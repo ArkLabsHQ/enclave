@@ -1352,19 +1352,23 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, ed25519.SeedSize))
 	attData := &AttestationData{}
 	attData.SetResponseSigningKey(key)
-	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: newRuntimeState(), attData: attData}
+	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: NewRuntimeState(), attData: attData}
 	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))
+	nonce := strings.Repeat("ef", nonceNumDigits/2)
 
 	// Without a PCR0 the enclave serves its own log: each object as stored, with
 	// the time S3 published it.
 	t.Run("its own log by default", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/enclave/v1/migration", nil)
-		req.Header.Set(signNonceHeader, "n1")
+		req.Header.Set(signNonceHeader, nonce)
 		rr := httptest.NewRecorder()
 		s.rm.ServeHTTP(rr, req)
 
 		require.Equal(t, http.StatusOK, rr.Code)
-		requireSignedBy(t, key, req, rr)
+		requireSigned(
+			t, key, rr.Header(),
+			http.MethodGet, req.RequestURI, nonce, nil, rr.Code, rr.Body.Bytes(),
+		)
 		var got MigrationGeneration
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
 		require.Equal(t, MigrationGeneration{
@@ -1376,12 +1380,15 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	// Any generation's log is served by its PCR0, so a verifier can walk the lineage.
 	t.Run("another generation's log by its PCR0", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/enclave/v1/migration?pcr0="+ancestor, nil)
-		req.Header.Set(signNonceHeader, "n2")
+		req.Header.Set(signNonceHeader, nonce)
 		rr := httptest.NewRecorder()
 		s.rm.ServeHTTP(rr, req)
 
 		require.Equal(t, http.StatusOK, rr.Code)
-		requireSignedBy(t, key, req, rr)
+		requireSigned(
+			t, key, rr.Header(),
+			http.MethodGet, req.RequestURI, nonce, nil, rr.Code, rr.Body.Bytes(),
+		)
 		var got MigrationGeneration
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
 		require.Equal(t, MigrationGeneration{
@@ -1395,12 +1402,15 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	t.Run("an uppercase PCR0 is lowercased", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet,
 			"/enclave/v1/migration?pcr0="+strings.ToUpper(ancestor), nil)
-		req.Header.Set(signNonceHeader, "n3")
+		req.Header.Set(signNonceHeader, nonce)
 		rr := httptest.NewRecorder()
 		s.rm.ServeHTTP(rr, req)
 
 		require.Equal(t, http.StatusOK, rr.Code)
-		requireSignedBy(t, key, req, rr)
+		requireSigned(
+			t, key, rr.Header(),
+			http.MethodGet, req.RequestURI, nonce, nil, rr.Code, rr.Body.Bytes(),
+		)
 		var got MigrationGeneration
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
 		require.Equal(t, MigrationGeneration{
@@ -1414,12 +1424,12 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	// A candidate has no signing key yet, so it refuses signed requests.
 	t.Run("refused while the enclave has no signing key", func(t *testing.T) {
 		candidate := &servers{
-			cfg: testCfg, rm: http.NewServeMux(), rt: newRuntimeState(),
+			cfg: testCfg, rm: http.NewServeMux(), rt: NewRuntimeState(),
 			attData: &AttestationData{},
 		}
 		require.NoError(t, candidate.ConfigureEnclaveInfoHandler(m))
 		req := httptest.NewRequest(http.MethodGet, "/enclave/v1/migration", nil)
-		req.Header.Set(signNonceHeader, "n4")
+		req.Header.Set(signNonceHeader, nonce)
 		rr := httptest.NewRecorder()
 		candidate.rm.ServeHTTP(rr, req)
 
@@ -1486,21 +1496,4 @@ func TestMetricsMiddleware(t *testing.T) {
 			require.Equal(t, tc.level, record["level"])
 		})
 	}
-}
-
-// requireSignedBy checks that the response carries key's signature over the
-// request and the response.
-func requireSignedBy(
-	t *testing.T,
-	key ed25519.PrivateKey,
-	req *http.Request,
-	rr *httptest.ResponseRecorder,
-) {
-	t.Helper()
-	signingContext, err := signing.CaptureResponseSigningContext(req, nil)
-	require.NoError(t, err)
-	sig, err := base64.StdEncoding.DecodeString(rr.Header().Get(signatureHeader))
-	require.NoError(t, err)
-	msg := signingContext.ResponseMessage(sha256.Sum256(rr.Body.Bytes()), rr.Code)
-	require.True(t, ed25519.Verify(key.Public().(ed25519.PublicKey), msg, sig))
 }

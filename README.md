@@ -1416,7 +1416,11 @@ in force that is neither finalised nor aborted), and tied records that block a
 handoff until an abort. A check that fails does not stop the walk: a handoff
 that did not wait the cooldown is still followed, and every failure is printed.
 It prints one line per record, finding and failure, then a summary, and exits
-non-zero if any check failed.
+non-zero if any check failed. With `--json` it prints the same as one JSON
+object on stdout instead, for scripts: `generations`, genesis first, each with
+its `pcr0`, `records`, `handoffs` (each a `request` and its `finalised`
+record, whose `target_pcr0` is the next generation), `pending`, `ambiguous` and
+`ignored`, then `failures`.
 
 The chain rests on the attested handoff records and on the genesis PCR0 you
 supply; the intent logs alone cannot show that a generation had no predecessor.

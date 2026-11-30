@@ -20,7 +20,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/fxamacker/cbor/v2"
 )
 
 const (
@@ -78,7 +77,6 @@ type migrationIntentLog struct {
 	s3        S3API
 	nsm       NSM
 	bucket    string
-	enc       cbor.EncMode
 	retention time.Duration
 }
 
@@ -95,13 +93,9 @@ func newMigrationIntentLog(
 		return nil, fmt.Errorf("migration intent bucket is required")
 	}
 	retention := cfg.IntentRetention
-	enc, err := cbor.CoreDetEncOptions().EncMode()
-	if err != nil {
-		return nil, fmt.Errorf("build migration intent CBOR encoder: %w", err)
-	}
 	return &migrationIntentLog{
 		cfg: cfg,
-		s3:  s3Client, nsm: nsm, bucket: bucket, enc: enc, retention: retention,
+		s3:  s3Client, nsm: nsm, bucket: bucket, retention: retention,
 	}, nil
 }
 

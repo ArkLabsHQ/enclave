@@ -111,7 +111,7 @@ func TestMigrationIntentAppend(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, verifyAttestationUserData(
 		fx.nsm, entry.Attestation, map[uint]string{0: fx.source},
-		mustMigrationIntentPayload(t, fx.log, entry, migrationIntentTestBucket),
+		mustMigrationIntentPayload(t, entry, migrationIntentTestBucket),
 	))
 
 	_, err = fx.log.Request(context.Background(), fx.source, targetB)
@@ -761,7 +761,7 @@ func TestMigrationIntentInvalidVersionsAreIgnored(t *testing.T) {
 			)
 		},
 		"untrusted root": func(t *testing.T, fx *migrationIntentFixture) []byte {
-			payload, err := fx.log.enc.Marshal(migrationIntentUserDataV1{
+			payload, err := migration.EncodeUserData(migrationIntentUserDataV1{
 				Schema:     migrationIntentSchemaV1,
 				BucketName: migrationIntentTestBucket,
 				Sequence:   2,
@@ -812,7 +812,7 @@ func TestMigrationIntentInvalidVersionsAreIgnored(t *testing.T) {
 				TargetPCR0: target,
 			})
 			require.NoError(t, err)
-			canonical, err := fx.log.enc.Marshal(migrationIntentUserDataV1{
+			canonical, err := migration.EncodeUserData(migrationIntentUserDataV1{
 				Schema:     migrationIntentSchemaV1,
 				BucketName: migrationIntentTestBucket,
 				Sequence:   2,
@@ -1103,12 +1103,11 @@ func TestMigrationIntentPagination(t *testing.T) {
 
 func mustMigrationIntentPayload(
 	t *testing.T,
-	log *migrationIntentLog,
 	entry migrationIntentObjectV1,
 	bucket string,
 ) []byte {
 	t.Helper()
-	payload, err := log.enc.Marshal(migrationIntentUserDataV1{
+	payload, err := migration.EncodeUserData(migrationIntentUserDataV1{
 		Schema:     entry.Schema,
 		BucketName: bucket,
 		Sequence:   entry.Sequence,
@@ -1758,7 +1757,7 @@ func (f *migrationIntentFixture) object(
 	pcr0 []byte,
 ) []byte {
 	t.Helper()
-	payload, err := f.log.enc.Marshal(migrationIntentUserDataV1{
+	payload, err := migration.EncodeUserData(migrationIntentUserDataV1{
 		Schema:     migrationIntentSchemaV1,
 		BucketName: bucket,
 		Sequence:   sequence,
@@ -1784,7 +1783,7 @@ func (f *migrationIntentFixture) reattest(t *testing.T, body []byte) []byte {
 	t.Helper()
 	entry, err := decodeMigrationIntentObject(body)
 	require.NoError(t, err)
-	payload := mustMigrationIntentPayload(t, f.log, entry, f.log.bucket)
+	payload := mustMigrationIntentPayload(t, entry, f.log.bucket)
 	entry.Attestation = f.signer.attest(
 		map[uint][]byte{0: f.pcr0}, time.Now().Add(-time.Minute), payload,
 	).docB64
@@ -1852,7 +1851,7 @@ func (f *migrationIntentFixture) finalisedObject(
 	t.Helper()
 	raw, err := snapshot.encode(f.log.cfg)
 	require.NoError(t, err)
-	payload, err := f.log.enc.Marshal(migrationIntentUserDataV1{
+	payload, err := migration.EncodeUserData(migrationIntentUserDataV1{
 		Schema:                migrationIntentSchemaV1,
 		BucketName:            f.log.bucket,
 		Sequence:              sequence,

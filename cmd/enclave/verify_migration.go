@@ -12,6 +12,38 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// migrationWalkReport is the --json output: every generation reached, genesis
+// first, and every failed check. Empty lists are [], not null.
+type migrationWalkReport struct {
+	Generations []generationReport `json:"generations"`
+	Failures    []string           `json:"failures"`
+}
+
+// generationReport is one generation's verified intent log and what it resolves to.
+type generationReport struct {
+	PCR0      string                  `json:"pcr0"`
+	Records   []migrationRecordReport `json:"records"`
+	Handoffs  []handoffReport         `json:"handoffs"`
+	Pending   *migrationRecordReport  `json:"pending"`
+	Ambiguous []migrationRecordReport `json:"ambiguous"`
+	Ignored   []string                `json:"ignored"`
+}
+
+// handoffReport is a finalised handoff and the request it stood on.
+type handoffReport struct {
+	Request   migrationRecordReport `json:"request"`
+	Finalised migrationRecordReport `json:"finalised"`
+}
+
+// migrationRecordReport is a verified intent record without its attestation.
+type migrationRecordReport struct {
+	Sequence    uint64    `json:"sequence"`
+	Action      string    `json:"action"`
+	TargetPCR0  string    `json:"target_pcr0"`
+	PublishedAt time.Time `json:"published_at"`
+	AttestedAt  time.Time `json:"attested_at"`
+}
+
 func newVerifyMigrationCommand() *cobra.Command {
 	var (
 		baseURL     string
@@ -19,6 +51,7 @@ func newVerifyMigrationCommand() *cobra.Command {
 		genesisPCR0 string
 		skipCOSE    bool
 		minCooldown time.Duration
+		jsonOutput  bool
 	)
 
 	cmd := &cobra.Command{
@@ -30,7 +63,8 @@ off to, and so on, all as signed responses. Verifies each record's attestation
 by the generation that wrote it, resolves each log by the runtime's rules,
 checks that every finalised handoff waited --min-cooldown after its request,
 and requires the enclave at --expected-pcr0 to be reached. Reports every
-migration handed off and any migration still pending.`,
+migration handed off and any migration still pending, as one JSON object on
+stdout with --json.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runVerifyMigration(cmd, verifyMigrationOptions{
@@ -39,6 +73,7 @@ migration handed off and any migration still pending.`,
 				genesisPCR0: genesisPCR0,
 				skipCOSE:    skipCOSE,
 				minCooldown: minCooldown,
+				jsonOutput:  jsonOutput,
 			})
 		},
 	}
@@ -52,6 +87,7 @@ migration handed off and any migration still pending.`,
 	cmd.Flags().
 		DurationVar(&minCooldown, "min-cooldown", 24*time.Hour,
 			"least attested time between a request and its finalised handoff")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print the walk as JSON on stdout")
 	_ = cmd.MarkFlagRequired("base-url")
 	_ = cmd.MarkFlagRequired("expected-pcr0")
 	_ = cmd.MarkFlagRequired("genesis-pcr0")
@@ -64,6 +100,7 @@ type verifyMigrationOptions struct {
 	genesisPCR0 string
 	skipCOSE    bool
 	minCooldown time.Duration
+	jsonOutput  bool
 }
 
 func runVerifyMigration(cmd *cobra.Command, opts verifyMigrationOptions) error {
@@ -102,6 +139,21 @@ func runVerifyMigration(cmd *cobra.Command, opts verifyMigrationOptions) error {
 			InsecureSkipCOSEVerify: opts.skipCOSE,
 		},
 	)
+	if opts.jsonOutput {
+		if err := json.NewEncoder(os.Stdout).Encode(newMigrationWalkReport(walk)); err != nil {
+			return fmt.Errorf("encode migration walk: %w", err)
+		}
+	} else {
+		printMigrationWalk(walk)
+	}
+	if len(walk.Failures) > 0 {
+		return fmt.Errorf("%d migration checks failed", len(walk.Failures))
+	}
+	return nil
+}
+
+// printMigrationWalk prints one line per record, finding and failure, then a summary.
+func printMigrationWalk(walk client.HandoffWalk) {
 	var records, handoffs, pending, ignored int
 	for _, generation := range walk.Generations {
 		for _, err := range generation.Ignored {
@@ -144,10 +196,63 @@ func runVerifyMigration(cmd *cobra.Command, opts verifyMigrationOptions) error {
 			"%d handed off, %d pending, %d ignored, %d failed\n",
 		records, len(walk.Generations), handoffs, pending, ignored, len(walk.Failures),
 	)
-	if len(walk.Failures) > 0 {
-		return fmt.Errorf("%d migration checks failed", len(walk.Failures))
+}
+
+// newMigrationWalkReport converts walk to the --json output.
+func newMigrationWalkReport(walk client.HandoffWalk) migrationWalkReport {
+	report := migrationWalkReport{
+		Generations: make([]generationReport, 0, len(walk.Generations)),
+		Failures:    errorMessages(walk.Failures),
 	}
-	return nil
+	for _, generation := range walk.Generations {
+		generationJSON := generationReport{
+			PCR0:      generation.PCR0,
+			Records:   newMigrationRecordReports(generation.Records),
+			Handoffs:  make([]handoffReport, 0, len(generation.Handoffs)),
+			Ambiguous: newMigrationRecordReports(generation.Ambiguous),
+			Ignored:   errorMessages(generation.Ignored),
+		}
+		for _, handoff := range generation.Handoffs {
+			generationJSON.Handoffs = append(generationJSON.Handoffs, handoffReport{
+				Request:   newMigrationRecordReport(handoff.Request),
+				Finalised: newMigrationRecordReport(handoff.Finalised),
+			})
+		}
+		if generation.Pending != nil {
+			pending := newMigrationRecordReport(*generation.Pending)
+			generationJSON.Pending = &pending
+		}
+		report.Generations = append(report.Generations, generationJSON)
+	}
+	return report
+}
+
+// newMigrationRecordReports converts records, [] when there are none.
+func newMigrationRecordReports(records []client.VerifiedMigrationRecord) []migrationRecordReport {
+	reports := make([]migrationRecordReport, 0, len(records))
+	for _, record := range records {
+		reports = append(reports, newMigrationRecordReport(record))
+	}
+	return reports
+}
+
+func newMigrationRecordReport(record client.VerifiedMigrationRecord) migrationRecordReport {
+	return migrationRecordReport{
+		Sequence:    record.Sequence,
+		Action:      record.Action,
+		TargetPCR0:  record.TargetPCR0,
+		PublishedAt: record.PublishedAt,
+		AttestedAt:  record.AttestedAt,
+	}
+}
+
+// errorMessages returns each error's message, [] when there are none.
+func errorMessages(errs []error) []string {
+	messages := make([]string, 0, len(errs))
+	for _, err := range errs {
+		messages = append(messages, err.Error())
+	}
+	return messages
 }
 
 // getVerifiedJSON fetches path as a verified, signed response and decodes its body.

@@ -191,6 +191,27 @@ func TestLeaseVerifyRejectsLapsedLease(t *testing.T) {
 	require.ErrorContains(t, err, "lapsed before renewal")
 }
 
+// An expiry far beyond the TTL is one peers may steal, so the holder must not trust it either.
+func TestLeaseVerifyRejectsFarFutureLease(t *testing.T) {
+	setLeaseTestEnv(t)
+	ctx := context.Background()
+	s3 := newFakeS3()
+	key := leaseObjectKey(testCfg, "genesis")
+
+	lease, err := TryAcquireLease(ctx, testCfg, s3, testLeaseBucket, "genesis", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	t.Cleanup(func() { _ = lease.Release(context.Background()) })
+
+	writeLeaseDoc(t, s3, key, time.Now().Add(3*time.Minute))
+	lease.setGuard(s3.currentETag(key))
+
+	err = lease.Verify(ctx)
+
+	require.ErrorIs(t, err, ErrLeaseLost)
+	require.ErrorContains(t, err, "lapsed before renewal")
+}
+
 func TestLeaseHeartbeatDetectsTheft(t *testing.T) {
 	setLeaseTestEnv(t)
 	ctx := context.Background()

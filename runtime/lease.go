@@ -359,6 +359,7 @@ func (l *Lease) get(ctx context.Context) (leaseDocV1, string, error) {
 }
 
 // lapsed reports whether the lease is stealable: expired, or set beyond 2*ttl by a skewed clock.
+// ttl must be the one every holder of this lease uses; production callers all pass leaseTTL.
 func (d leaseDocV1) lapsed(now time.Time, ttl time.Duration) bool {
 	expiresAt := time.Unix(d.ExpiresAt, 0)
 	if now.After(expiresAt) {

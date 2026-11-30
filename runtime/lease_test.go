@@ -84,6 +84,19 @@ func TestLeaseStealsOnlyAfterExpiry(t *testing.T) {
 	})
 }
 
+// A peer whose clock runs far ahead must not hold the lease forever.
+func TestLeaseStealsFarFutureExpiry(t *testing.T) {
+	setLeaseTestEnv(t)
+	ctx := context.Background()
+	s3 := newFakeS3()
+	writeLeaseDoc(t, s3, leaseObjectKey(testCfg, "genesis"), time.Now().Add(time.Hour))
+
+	lease, err := TryAcquireLease(ctx, testCfg, s3, testLeaseBucket, "genesis", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	require.NoError(t, lease.Release(ctx))
+}
+
 func TestLeaseConcurrentStealAdmitsExactlyOne(t *testing.T) {
 	setLeaseTestEnv(t)
 	ctx := context.Background()
@@ -170,6 +183,27 @@ func TestLeaseVerifyRejectsLapsedLease(t *testing.T) {
 	require.NoError(t, lease.Verify(ctx))
 
 	writeLeaseDoc(t, s3, key, time.Now().Add(-time.Minute))
+	lease.setGuard(s3.currentETag(key))
+
+	err = lease.Verify(ctx)
+
+	require.ErrorIs(t, err, ErrLeaseLost)
+	require.ErrorContains(t, err, "lapsed before renewal")
+}
+
+// An expiry far beyond the TTL is one peers may steal, so the holder must not trust it either.
+func TestLeaseVerifyRejectsFarFutureLease(t *testing.T) {
+	setLeaseTestEnv(t)
+	ctx := context.Background()
+	s3 := newFakeS3()
+	key := leaseObjectKey(testCfg, "genesis")
+
+	lease, err := TryAcquireLease(ctx, testCfg, s3, testLeaseBucket, "genesis", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	t.Cleanup(func() { _ = lease.Release(context.Background()) })
+
+	writeLeaseDoc(t, s3, key, time.Now().Add(3*time.Minute))
 	lease.setGuard(s3.currentETag(key))
 
 	err = lease.Verify(ctx)
@@ -265,7 +299,7 @@ func TestLeaseClaimRetriesWhenHolderReleasesMidSteal(t *testing.T) {
 func TestAcquireLeaseBlocksUntilContextEnds(t *testing.T) {
 	setLeaseTestEnv(t)
 	s3 := newFakeS3()
-	writeLeaseDoc(t, s3, leaseObjectKey(testCfg, "genesis"), time.Now().Add(time.Hour))
+	writeLeaseDoc(t, s3, leaseObjectKey(testCfg, "genesis"), time.Now().Add(time.Minute))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()

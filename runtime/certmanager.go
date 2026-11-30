@@ -100,7 +100,10 @@ func (m *certManager) resolve(ctx context.Context) (*certBundle, error) {
 
 	// Prevents duplicate issuance if multiple enclaves start up at once.
 	slog.Info("no shared certificate found, issuing", "fqdn", m.fqdn)
-	lease, err := AcquireLease(ctx, m.cfg, m.s3, m.leaseBucket, certLeaseName, leaseTTL)
+	// Bounded so a lease that is never released cannot hang boot.
+	waitCtx, cancel := context.WithTimeout(ctx, certIssueTimeout)
+	defer cancel()
+	lease, err := AcquireLease(waitCtx, m.cfg, m.s3, m.leaseBucket, certLeaseName, leaseTTL)
 	if err != nil {
 		return nil, fmt.Errorf("acquire renewal lease for first issuance: %w", err)
 	}

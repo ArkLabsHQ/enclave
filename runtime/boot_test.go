@@ -297,7 +297,7 @@ func TestGenesisPublishesItsSnapshotAndNothingToSSM(t *testing.T) {
 // A live peer lease must stop genesis before any KMS key is minted
 func TestBootGenesisBlocksOnPeerLease(t *testing.T) {
 	fx := newGenesisFixture(t, bytes.Repeat([]byte{0xab}, 48))
-	writeLeaseDoc(t, fx.s3f, leaseObjectKey(testCfg, genesisLeaseName), time.Now().Add(time.Hour))
+	writeLeaseDoc(t, fx.s3f, leaseObjectKey(testCfg, genesisLeaseName), time.Now().Add(leaseTTL))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -459,7 +459,7 @@ func TestAwaitGenesisWaitsOnLiveHolder(t *testing.T) {
 	pcr0 := bytes.Repeat([]byte{0xab}, 48)
 	fx := newGenesisFixture(t, pcr0)
 
-	writeLeaseDoc(t, fx.s3f, leaseObjectKey(testCfg, genesisLeaseName), time.Now().Add(time.Hour))
+	writeLeaseDoc(t, fx.s3f, leaseObjectKey(testCfg, genesisLeaseName), time.Now().Add(leaseTTL))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()

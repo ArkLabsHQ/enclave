@@ -4,12 +4,16 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     aws-nitro-util.url = "github:monzo/aws-nitro-util";
+    # The tag the e2e-upgrade check hands off from, bumped on each new tag: HEAD
+    # must adopt from the tag before it, not from older ones.
+    previous-release.url = "github:ArkLabsHQ/enclave/v0.1.0";
   };
 
   outputs =
     {
       nixpkgs,
       aws-nitro-util,
+      previous-release,
       self,
     }:
     let
@@ -53,7 +57,7 @@
                 };
                 modRoot = "runtime";
                 subPackages = [ "cmd/runtime" ];
-                vendorHash = "sha256-qcp0NMASbbAwfrXzvrmrPzVodOM1tWTFGd0qbUlWe2E=";
+                vendorHash = "sha256-lfn3QQF3X+S8uZs7e2qEm3pz5lmcSsVVc0iCR1/9IAw=";
                 env.CGO_ENABLED = "0";
                 buildFlags = [
                   "-trimpath"
@@ -67,8 +71,8 @@
               # x86_64-linux only, like runtime: aarch64 EIFs measure correctly but
               # cannot boot. Built from nix/tests/test-app, and exposed so this repo can
               # exercise its own eif-build workflow against a real EIF.
-              eif-blue = (import ./nix/tests { inherit pkgs system self; }).eif-blue;
-              eif-green = (import ./nix/tests { inherit pkgs system self; }).eif-green;
+              eif-blue = (import ./nix/tests { inherit pkgs system self previous-release; }).eif-blue;
+              eif-green = (import ./nix/tests { inherit pkgs system self previous-release; }).eif-green;
             }
           ))
           (
@@ -80,7 +84,7 @@
                   version = "0.1.0";
                   src = ./.;
                   subPackages = [ "cmd/enclave" ];
-                  vendorHash = "sha256-b8KdAcUWJlrahRd14/g8Uc0c10O+rlbPOkpB9EXarCg=";
+                  vendorHash = "sha256-kaRn8fuWj4pTeMqpyjkukX86S0+G3HBZbmIPPCjOB2U=";
                   env.GOWORK = "off";
                   buildFlags = [
                     "-trimpath"
@@ -109,6 +113,12 @@
               pkgs.golangci-lint-langserver
               pkgs.golines
               pkgs.gopls
+              # examples/proxy/: code generation and the TypeScript caller.
+              pkgs.buf
+              pkgs.protoc-gen-go
+              pkgs.protoc-gen-go-grpc
+              pkgs.protoc-gen-es
+              pkgs.nodejs_24
             ];
           };
         }
@@ -121,6 +131,7 @@
             pkgs
             system
             self
+            previous-release
             ;
         }).checks
       );

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -61,6 +63,22 @@ type MigrationStatus struct {
 // MigrationGeneration is the JSON body returned by GET /enclave/v1/migration:
 // one generation's intent log, each record as stored.
 type MigrationGeneration = migration.Generation
+
+// Serialize encodes "cooldown:", RemainingSeconds as a big-endian uint64,
+// "pcr0:", then the 48-byte target PCR0 (70 bytes), zero unless cooling down or eligible.
+func (s *MigrationStatus) Serialize() ([]byte, error) {
+	var target [sha512.Size384]byte
+	if s.State == migrationStateCoolingDown || s.State == migrationStateEligible {
+		_, raw, err := normalizePCR0(s.TargetPCR0)
+		if err != nil {
+			return nil, fmt.Errorf("pending migration target PCR0: %w", err)
+		}
+		copy(target[:], raw)
+	}
+	payload := binary.BigEndian.AppendUint64([]byte(cooldownPrefix), uint64(s.RemainingSeconds))
+	payload = append(payload, pcr0Prefix...)
+	return append(payload, target[:]...), nil
+}
 
 // migrationChallenge is the verified content of a predecessor's challenge
 // attestation. Both fields are signed by the NSM, so SSM cannot alter them.

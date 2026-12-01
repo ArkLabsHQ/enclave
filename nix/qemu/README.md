@@ -16,10 +16,10 @@ again from a genesis image.
 ## Host requirements
 
 - x86_64. QEMU's `nitro-enclave` machine exists only there.
-- `/dev/kvm`, writable by the slot containers, is recommended. Without it the slots
-  fall back to software emulation; see below. The host's clocksource does not
-  matter: images built with `lib.qemuEifEnv` start no clock sync and need no
-  `/dev/ptp0`.
+- `/dev/kvm`, writable by the slot containers. A slot refuses to start without it.
+  Software emulation exists for a short trial only; see below. The host's
+  clocksource does not matter: images built with `lib.qemuEifEnv` start no clock
+  sync and need no `/dev/ptp0`.
 - `vsock_loopback`: `modprobe vsock_loopback`, and `vsock_loopback` in
   `/etc/modules-load.d/vsock.conf` to keep it across reboots.
 - AF_VSOCK allowed for the containers that use it. Docker's default seccomp profile
@@ -36,11 +36,11 @@ naming the missing requirement.
 
 ### Without KVM
 
-A slot uses KVM when `/dev/kvm` is writable and QEMU's software emulation (TCG)
-otherwise, and says which at start. `ENCLAVE_QEMU_ACCEL=kvm` or `tcg` forces the
-choice; `kvm` without a usable `/dev/kvm` is an error. A container cannot start
-when a device listed under `devices` is missing, so on such a host add the
-override that leaves the slots with `/dev/vsock` only:
+A slot uses KVM and exits without a usable `/dev/kvm`. `ENCLAVE_QEMU_ACCEL=tcg`
+runs it under QEMU's software emulation (TCG) instead. It is never chosen
+silently, because of what it costs. A container also cannot start when a device
+listed under `devices` is missing, so on such a host add the override that sets
+the variable and leaves the slots with `/dev/vsock` only:
 
 ```sh
 docker compose -f compose.yaml -f compose.no-kvm.yaml up -d

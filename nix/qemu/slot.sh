@@ -11,17 +11,15 @@ die() {
 
 [ "$(uname -m)" = x86_64 ] || die "host is $(uname -m); QEMU's nitro-enclave machine needs x86_64"
 [ -f "$eif_dir/image.eif" ] || die "no image.eif in ENCLAVE_QEMU_EIF_DIR ($eif_dir)"
-accel=${ENCLAVE_QEMU_ACCEL:-}
-if [ -z "$accel" ]; then
-  if [ -w /dev/kvm ]; then accel=kvm; else accel=tcg; fi
-fi
+accel=${ENCLAVE_QEMU_ACCEL:-kvm}
 case $accel in
   kvm)
-    [ -w /dev/kvm ] || die "ENCLAVE_QEMU_ACCEL=kvm, but /dev/kvm is missing or not writable"
+    [ -w /dev/kvm ] || die "/dev/kvm is missing or not writable. The enclave needs KVM;" \
+      "ENCLAVE_QEMU_ACCEL=tcg runs it under software emulation for a short trial only (see the README)"
     accel_args=(-enable-kvm -cpu host)
     ;;
   tcg)
-    echo "enclave-qemu-slot: warning: no KVM, using software emulation; the enclave runs much slower" >&2
+    echo "enclave-qemu-slot: warning: software emulation: boots can hang and the clock drifts; for a short trial only" >&2
     accel_args=(-accel tcg -cpu max)
     ;;
   *) die "ENCLAVE_QEMU_ACCEL must be kvm or tcg, not '$accel'" ;;

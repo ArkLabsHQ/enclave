@@ -334,6 +334,7 @@ measurement. A subset can be overridden at runtime from SSM.
 | `ENCLAVE_DEV` | `false` | Selects development retention periods, write timeout, clock-sync interval and unlocked KMS policy, as listed below. Attestation signature verification remains enabled. See [Security notes](#security-notes). |
 | `ENCLAVE_INSECURE_VERIFY_SKIPPED` | `false` | Skips COSE signature and certificate chain verification of attestation documents only when `ENCLAVE_DEV=true`. Ignored entirely in production, including malformed values. For QEMU-based tests only. Baked into the EIF, never read from the SSM overlay. |
 | `ENCLAVE_VERIFY_CLOCK_SOURCE` | `true` | Requires the system clock source to be `kvm-clock`. Can be enabled or disabled in either production or dev mode. Baked into the EIF, never read from the SSM overlay. |
+| `ENCLAVE_CLOCK_SYNC_SKIPPED` | `false` | Starts no clock sync, so the enclave needs no `/dev/ptp0`, only when `ENCLAVE_DEV=true`. Ignored entirely in production, including malformed values. For hosts that cannot provide a PTP device, such as QEMU without KVM. Baked into the EIF, never read from the SSM overlay. |
 | `ENCLAVE_PREVIOUS_PCR0` | required | Predecessor PCR0 for migration, or `genesis` for a fresh deployment. Measured and not SSM-overridable; see [Boot paths](#boot-paths). |
 | `ENCLAVE_SECRETS_CONFIG` | empty | JSON array of managed static secrets. Schema below. |
 | `ENCLAVE_AWS_REGION` | `us-east-1` | Region for all AWS SDK clients. |
@@ -402,7 +403,9 @@ The runtime hard-steps the clock onto the PTP hardware clock at startup, then
 runs a PI servo that corrects frequency drift every five minutes in production
 or every five seconds with `ENCLAVE_DEV=true`. Offsets above 100 ms trigger
 another hard-step. `/dev/ptp0` is mandatory even when clock-source verification
-is disabled; the boot fails without it.
+is disabled; the boot fails without it. The one exception is a dev image built
+with `ENCLAVE_CLOCK_SYNC_SKIPPED=true`: it starts no clock sync and keeps the
+clock the guest kernel gives it.
 
 ### Telemetry
 
@@ -701,8 +704,8 @@ Set `/prod/wallet/enclave/env/ENCLAVE_FQDN` separately for the runtime's TLS cer
 The overlay cannot change the runtime's captured identity, lineage or security
 settings: `ENCLAVE_NAMESPACE`, `ENCLAVE_APP_NAME`, `ENCLAVE_SECRETS_CONFIG`,
 `ENCLAVE_INHERIT_SECRETS_CONFIG`, `ENCLAVE_DEV`, `ENCLAVE_MIGRATION_COOLDOWN`,
-`ENCLAVE_VERIFY_CLOCK_SOURCE`, `ENCLAVE_INSECURE_VERIFY_SKIPPED` and
-`ENCLAVE_PREVIOUS_PCR0`. Changing those runtime settings requires rebuilding the
+`ENCLAVE_VERIFY_CLOCK_SOURCE`, `ENCLAVE_INSECURE_VERIFY_SKIPPED`,
+`ENCLAVE_CLOCK_SYNC_SKIPPED` and `ENCLAVE_PREVIOUS_PCR0`. Changing those runtime settings requires rebuilding the
 image. `ENCLAVE_DEV` selects the KMS lock posture and Object Lock retentions;
 neither has a separate environment-variable override.
 

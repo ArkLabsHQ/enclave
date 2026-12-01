@@ -279,6 +279,20 @@ func TestAdjustSetsFrequencyOnly(t *testing.T) {
 	require.Equal(t, int64(1500), clockSyncReadings.freqPpb.Load())
 }
 
+func TestStartClockSyncerSkipped(t *testing.T) {
+	origOpen := openPTPDevice
+	defer func() { openPTPDevice = origOpen }()
+	openPTPDevice = func() (*os.File, error) {
+		t.Fatal("a skipped clock sync must not open the PTP device")
+		return nil, nil
+	}
+
+	ctx := context.Background()
+	got, err := StartClockSyncer(ctx, &Config{ClockSyncSkipped: true})
+	require.NoError(t, err)
+	require.Equal(t, ctx, got)
+}
+
 // TestNewClockSyncer covers the OS-facing bootstrap: every failure path is fatal
 // (that decision is what gates whether the enclave boots), and success wires the
 // retry/timeout defaults.

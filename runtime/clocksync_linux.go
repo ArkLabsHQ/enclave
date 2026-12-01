@@ -112,6 +112,11 @@ func StartClockSyncer(ctx context.Context, cfg *Config) (context.Context, error)
 		}
 	}
 
+	if cfg.ClockSyncSkipped {
+		slog.Warn("INSECURE: skipping clock sync; the enclave clock is not disciplined")
+		return ctx, nil
+	}
+
 	cs, err := newClockSyncer(cfg.ClockSyncInterval)
 	if err != nil {
 		return nil, err

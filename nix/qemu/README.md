@@ -17,9 +17,10 @@ again from a genesis image.
 
 - x86_64. QEMU's `nitro-enclave` machine exists only there.
 - `/dev/kvm`, writable by the slot containers. A slot refuses to start without it.
-  Software emulation exists for a short trial only; see below. The host's
-  clocksource does not matter: images built with `lib.qemuEifEnv` start no clock
-  sync and need no `/dev/ptp0`.
+  Software emulation exists for a short trial only; see below. No particular
+  host clocksource should be needed: images built with `lib.qemuEifEnv` start no
+  clock sync and need no `/dev/ptp0`. That has only been run on hosts whose
+  clocksource is `tsc`.
 - `vsock_loopback`: `modprobe vsock_loopback`, and `vsock_loopback` in
   `/etc/modules-load.d/vsock.conf` to keep it across reboots.
 - AF_VSOCK allowed for the containers that use it. Docker's default seccomp profile

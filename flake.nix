@@ -46,17 +46,18 @@
               runtime = pkgs.buildGoModule (finalAttrs: {
                 pname = "runtime";
                 version = "0.1.0";
-                # Only these two directories, so unrelated edits do not rebuild the runtime.
+                # Only these directories, so unrelated edits do not rebuild the runtime.
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
                   fileset = pkgs.lib.fileset.unions [
                     ./runtime
+                    ./internal/migration
                     ./internal/signing
                   ];
                 };
                 modRoot = "runtime";
                 subPackages = [ "cmd/runtime" ];
-                vendorHash = "sha256-/c3tonLTeWaVO3+QOjf8apo2cqYGVLalghBe+QLOeyk=";
+                vendorHash = "sha256-lfn3QQF3X+S8uZs7e2qEm3pz5lmcSsVVc0iCR1/9IAw=";
                 env.CGO_ENABLED = "0";
                 buildFlags = [
                   "-trimpath"
@@ -83,7 +84,7 @@
                   version = "0.1.0";
                   src = ./.;
                   subPackages = [ "cmd/enclave" ];
-                  vendorHash = "sha256-ZrRnAJMhtkx+rtJdW1yNK3yS38ndbRMFCUScXZDFR1M=";
+                  vendorHash = "sha256-kaRn8fuWj4pTeMqpyjkukX86S0+G3HBZbmIPPCjOB2U=";
                   env.GOWORK = "off";
                   buildFlags = [
                     "-trimpath"

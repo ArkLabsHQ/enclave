@@ -131,7 +131,7 @@ interfaces are documented under [Deployment](#deployment).
 
 | Endpoint | Direction | Purpose |
 |---|---|---|
-| vsock CID 3:1024 | enclave to host | gvproxy L2 network |
+| vsock CID 3:`<enclave CID>` | enclave to host | gvproxy L2 network |
 | vsock CID 3:8002 | enclave to host | IMDS forwarding |
 | vsock CID 3:9000 | EIF init to host | boot heartbeat |
 | TCP :443 | public to enclave | TLS, runtime API, application proxy |
@@ -369,10 +369,11 @@ credentials. `ENCLAVE_VIPROXY_ENABLED` has been removed; setting it to `false`
 has no effect. The listen and target addresses remain configurable through
 `ENCLAVE_VIPROXY_IN_ADDRS` and `ENCLAVE_VIPROXY_OUT_ADDRS`.
 
-The external TLS listener (443), the internal loopback listener (8080) and the
-host vsock port gvproxy listens on (1024) are fixed. The last of those is
-hardcoded on the host side too, so a value only the enclave knew about would
-silently break networking.
+The external TLS listener (443) and the internal loopback listener (8080) are
+fixed. The host vsock port gvproxy listens on is not configuration: the runtime
+reads its own CID at boot and dials that port, so the launcher sets both by
+assigning the CID. The CID is not measured, and the same EIF runs in any host
+slot.
 
 ### Migration
 
@@ -976,8 +977,13 @@ interfaces.
 
 - Launch the EIF with AWS Nitro Enclaves and allocate sufficient CPU and memory.
 - Make `/dev/nsm` and `/dev/ptp0` available inside the enclave.
-- Run gvproxy at host CID 3, vsock port 1024, with outbound connectivity to the
-  configured AWS endpoints and any application dependencies.
+- Give each enclave on a host its own CID, and run one gvproxy per enclave at
+  host CID 3 on the vsock port equal to that CID, with outbound connectivity to
+  the configured AWS endpoints and any application dependencies. Do not use
+  CIDs 0 to 3 or 4294967295, the shared service ports 8002 and 9000, or another
+  host vsock listener's port; the enclave refuses to boot on the reserved ones.
+  An EIF built before CID discovery dials port 1024 whatever its CID, so give
+  it CID 1024.
 - Forward IMDS from host CID 3, vsock port 8002, to the host's instance metadata
   service so the runtime can obtain AWS credentials.
 - Answer the EIF boot heartbeat at host CID 3, vsock port 9000.

@@ -66,14 +66,9 @@ pkgs.testers.runNixOSTest {
       # Two 2048M enclaves plus the emulator.
       virtualisation.memorySize = 6144;
       virtualisation.cores = 4;
-      virtualisation.qemu.options = [ "-cpu host,migratable=off,+invtsc" ];
+      virtualisation.qemu.options = [ "-cpu host" ];
 
       boot.kernelModules = [ "vsock_loopback" ];
-      # ptp_kvm needs the intermediate VM's KVM clock-pairing hypercall.
-      boot.kernelParams = lib.mkAfter [
-        "clocksource=tsc"
-        "tsc=reliable"
-      ];
 
       environment.systemPackages = [
         pkgs.awscli2

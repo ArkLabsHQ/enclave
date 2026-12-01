@@ -71,6 +71,7 @@ func setConfigTestEnv(t *testing.T, dev bool) {
 	t.Setenv(envMigrationCooldown, "")
 	t.Setenv(envVerifyClockSource, "")
 	t.Setenv(envInsecureVerifySkipped, "")
+	t.Setenv(envClockSyncSkipped, "")
 	t.Setenv(envTraces, "")
 	t.Setenv(envMetrics, "")
 	t.Setenv(envOtelEndpointEnv, "APP_OTEL_ENDPOINT")
@@ -539,6 +540,33 @@ func TestLoadConfigInsecureVerifySkipped(t *testing.T) {
 	}
 }
 
+func TestLoadConfigClockSyncSkipped(t *testing.T) {
+	for _, dev := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, value string
+			want        bool
+		}{
+			{name: "unset"},
+			{name: "enabled", value: "true", want: dev},
+			{name: "disabled", value: "false"},
+			{name: "uppercase uses default", value: " TRUE "},
+		} {
+			t.Run("dev="+strconv.FormatBool(dev)+"/"+tc.name, func(t *testing.T) {
+				setConfigTestEnv(t, dev)
+				t.Setenv(envClockSyncSkipped, tc.value)
+
+				cfg, err := LoadConfig()
+				require.NoError(t, err)
+				require.Equal(t, tc.want, cfg.ClockSyncSkipped)
+				require.True(t, cfg.VerifyClockSource,
+					"skipping the clock sync must not waive the clock-source assertion")
+				require.False(t, cfg.InsecureVerifySkipped)
+				require.Empty(t, os.Getenv(envClockSyncSkipped), "the app must not inherit it")
+			})
+		}
+	}
+}
+
 func TestApplySSMOverlay(t *testing.T) {
 	t.Setenv(envSecretsConfig, "[]")
 	t.Setenv(envDev, "false")
@@ -647,6 +675,7 @@ func TestApplySSMOverlay(t *testing.T) {
 					path(envMigrationCooldown):     "0s",
 					path(envVerifyClockSource):     "false",
 					path(envInsecureVerifySkipped): "true",
+					path(envClockSyncSkipped):      "true",
 					path(envTraces):                "true",
 					path(envMetrics):               "true",
 					path(envPreviousPCR0):          "evil-pcr0",
@@ -663,6 +692,7 @@ func TestApplySSMOverlay(t *testing.T) {
 				require.Empty(t, os.Getenv(envVerifyClockSource))
 				require.Empty(t, os.Getenv(envInsecureVerifySkipped),
 					"the overlay must not be able to skip attestation verification")
+				require.Empty(t, os.Getenv(envClockSyncSkipped))
 				require.Empty(t, os.Getenv(envPreviousPCR0))
 				require.Equal(
 					t,

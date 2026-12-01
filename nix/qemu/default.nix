@@ -5,7 +5,9 @@ let
   qemuEifEnv = {
     ENCLAVE_DEV = "true";
     ENCLAVE_INSECURE_VERIFY_SKIPPED = "true";
-    ENCLAVE_VERIFY_CLOCK_SOURCE = "true";
+    # Without KVM, or on a kvm-clock host, the guest has neither kvm-clock nor /dev/ptp0.
+    ENCLAVE_VERIFY_CLOCK_SOURCE = "false";
+    ENCLAVE_CLOCK_SYNC_SKIPPED = "true";
     ENCLAVE_MIGRATION_COOLDOWN = "60s";
     # awsmocks only accepts OTLP uploads signed for us-east-1.
     ENCLAVE_AWS_REGION = "us-east-1";

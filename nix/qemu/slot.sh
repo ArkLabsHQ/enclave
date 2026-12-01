@@ -10,15 +10,21 @@ die() {
 }
 
 [ "$(uname -m)" = x86_64 ] || die "host is $(uname -m); QEMU's nitro-enclave machine needs x86_64"
-[ -w /dev/kvm ] || die "/dev/kvm is missing or not writable; the enclave needs KVM, and /dev/ptp0 inside it comes from KVM"
 [ -f "$eif_dir/image.eif" ] || die "no image.eif in ENCLAVE_QEMU_EIF_DIR ($eif_dir)"
-clock=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null || echo unknown)
-if [ "$clock" != tsc ]; then
-  echo "enclave-qemu-slot: warning: host clocksource is $clock, not tsc. tsc is known to work," \
-    "hyperv_clocksource_tsc_page is expected to, kvm-clock is known not to. Without it the enclave" \
-    "has no /dev/ptp0 and its console reports 'open /dev/ptp0'." >&2
-fi
-echo "enclave-qemu-slot: PCR0 $(jq -r .PCR0 "$eif_dir/pcr.json" 2>/dev/null || echo unknown), CID $cid, listening on $listen" >&2
+accel=${ENCLAVE_QEMU_ACCEL:-kvm}
+case $accel in
+  kvm)
+    [ -w /dev/kvm ] || die "/dev/kvm is missing or not writable. The enclave needs KVM;" \
+      "ENCLAVE_QEMU_ACCEL=tcg runs it under software emulation for a short trial only (see the README)"
+    accel_args=(-enable-kvm -cpu host)
+    ;;
+  tcg)
+    echo "enclave-qemu-slot: warning: software emulation: boots can hang and the clock drifts; for a short trial only" >&2
+    accel_args=(-accel tcg -cpu max)
+    ;;
+  *) die "ENCLAVE_QEMU_ACCEL must be kvm or tcg, not '$accel'" ;;
+esac
+echo "enclave-qemu-slot: PCR0 $(jq -r .PCR0 "$eif_dir/pcr.json" 2>/dev/null || echo unknown), CID $cid, $accel, listening on $listen" >&2
 
 run=$(mktemp -d)
 printf 'stack:\n  forwards:\n    "%s": "192.168.127.2:443"\n' "$listen" >"$run/gvproxy.yml"
@@ -42,8 +48,7 @@ qemu-system-x86_64 \
   -kernel "$eif_dir/image.eif" \
   -m "${memory}M" \
   -smp "$cpus" \
-  -enable-kvm \
-  -cpu host \
+  "${accel_args[@]}" \
   -display none \
   -no-reboot \
   -chardev stdio,id=console,signal=off \

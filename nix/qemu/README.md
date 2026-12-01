@@ -1,7 +1,7 @@
 # Running enclave images under QEMU
 
 This directory lets an application repository run its enclave image on an ordinary
-Linux host with KVM: two enclave slots and an emulated AWS, under plain
+Linux host, preferably with KVM: two enclave slots and an emulated AWS, under plain
 `docker compose`, so the blue/green upgrade can be rehearsed with the runtime's own
 semantics before it is run on Nitro.
 
@@ -16,12 +16,10 @@ again from a genesis image.
 ## Host requirements
 
 - x86_64. QEMU's `nitro-enclave` machine exists only there.
-- `/dev/kvm`, writable by the slot containers.
-- A TSC-based host clocksource. The enclave's `/dev/ptp0` comes from `ptp_kvm`,
-  which works only while the host's own clocksource is TSC-based: `tsc` is known
-  to work, `hyperv_clocksource_tsc_page` is expected to, and `kvm-clock`, usual on
-  a cloud VM, does not. The slot warns at start when the clocksource is not `tsc`;
-  the enclave then fails its boot with `open /dev/ptp0`.
+- `/dev/kvm`, writable by the slot containers. A slot refuses to start without it.
+  Software emulation exists for a short trial only; see below. The host's
+  clocksource does not matter: images built with `lib.qemuEifEnv` start no clock
+  sync and need no `/dev/ptp0`.
 - `vsock_loopback`: `modprobe vsock_loopback`, and `vsock_loopback` in
   `/etc/modules-load.d/vsock.conf` to keep it across reboots.
 - AF_VSOCK allowed for the containers that use it. Docker's default seccomp profile
@@ -36,15 +34,45 @@ again from a genesis image.
 Each service checks what it needs before it starts and exits with a message
 naming the missing requirement.
 
+### Without KVM
+
+A slot uses KVM and exits without a usable `/dev/kvm`. `ENCLAVE_QEMU_ACCEL=tcg`
+runs it under QEMU's software emulation (TCG) instead. It is never chosen
+silently, because of what it costs. A container also cannot start when a device
+listed under `devices` is missing, so on such a host add the override that sets
+the variable and leaves the slots with `/dev/vsock` only:
+
+```sh
+docker compose -f compose.yaml -f compose.no-kvm.yaml up -d
+```
+
+The image and its PCR0 are the same either way; the accelerator is not measured.
+Software emulation is a fallback for trying the stack, not for running it, because
+of what it costs. Measured on one 20-thread x86_64 host:
+
+- About half of all boots hang in the enclave kernel's early TSC calibration
+  (`tsc: Marking TSC unstable due to could not calculate TSC khz`), with QEMU
+  spinning one core. Nothing restarts a hung slot; stop and start it again.
+- A boot that gets through reaches `ready` in about 40 s instead of 7 s, and the
+  handoff takes about 100 s instead of 90 s.
+- The enclave's clock starts up to 30 s behind the host's and then loses 10 to 15%
+  more, because the guest falls back to counting timer ticks and misses them. With
+  no clock sync nothing corrects it. Once it is more than two minutes behind,
+  about 15 minutes after boot, the Object Lock retention the enclave sets no longer
+  covers the dev write budget: its migration records and its successor's snapshot
+  are ignored, and an upgrade fails. A software-emulated slot can serve and be
+  upgraded only while it is young.
+
 ## What the flake provides
 
 | Output | Purpose |
 |---|---|
-| `lib.qemuEifEnv` | The measured environment for an image that runs here: dev mode, a 60 s migration cooldown, and every `AWS_ENDPOINT_URL_*` pointing at the emulator at `10.123.0.10`. |
+| `lib.qemuEifEnv` | The measured environment for an image that runs here: dev mode, no clock sync and no clock-source check (so it runs on any host clocksource, with or without KVM), a 60 s migration cooldown, and every `AWS_ENDPOINT_URL_*` pointing at the emulator at `10.123.0.10`. |
 | `lib.qemuSlotImage { pkgs, eif, name ? "enclave-qemu-slot" }` | One image per EIF: the slot launcher, QEMU, `vhost-device-vsock`, `gvproxy` and the EIF at `/eif`, tagged with the EIF's lower-case PCR0. |
 | `packages.x86_64-linux.qemu-host-image` | One image for everything that is not an enclave: the emulator, provisioning, the vsock listeners, the router, the operator tool and the `enclave` CLI. |
 | `packages.x86_64-linux.qemu-slot`, `qemu-host` | The same scripts without the images. |
 | `nix/qemu/compose.yaml` | The reference stack. Copy it into your repository. |
+| `nix/qemu/compose.no-kvm.yaml` | The override for a host without `/dev/kvm`. |
 
 Nothing is published from this repository. Build both images from your own pinned
 input of this flake and push them to your own registry, so that one lock file pins
@@ -242,7 +270,14 @@ boots.
 - `/enclave/v1/info` reports `status: failed`: its `error` says why. The runtime's
   permission preflight, the clock and IMDS are covered in the main README's
   Troubleshooting section.
-- `open /dev/ptp0` in the console: the host clocksource, see above.
+- `open /dev/ptp0` in the console: the image re-enables clock sync
+  (`ENCLAVE_CLOCK_SYNC_SKIPPED = "false"` over `lib.qemuEifEnv`). That needs KVM on
+  a host whose own clocksource is TSC-based, such as `tsc`; `kvm-clock`, usual on a
+  cloud VM, does not provide the device. Clock-source verification
+  (`ENCLAVE_VERIFY_CLOCK_SOURCE`) additionally needs the enclave to run on
+  `kvm-clock`, so it also needs KVM.
+- A slot under software emulation prints its kernel boot up to
+  `could not calculate TSC khz` and stops: the boot hung. Restart the slot.
 - The runtime cannot get credentials: `vsock-host` is down, or the emulator is not
   reachable at `10.123.0.10`.
 - A request fails without an HTTP status: `vhost-device-vsock` 0.3 occasionally
@@ -253,7 +288,8 @@ boots.
 
 | | Production | Here |
 |---|---|---|
-| Hypervisor | Nitro | QEMU `nitro-enclave` with KVM |
+| Hypervisor | Nitro | QEMU `nitro-enclave`, with KVM or software emulation |
+| Clock | Synchronised to the PTP clock | No clock sync; the clock is whatever the guest kernel keeps |
 | Attestation | NSM with the AWS certificate chain | Emulated NSM, no chain; signature verification skipped |
 | AWS | Real services and KMS | MiniStack and `awsmocks` |
 | Boot heartbeat | `nitro-cli` | `socat` in `vsock-host` |

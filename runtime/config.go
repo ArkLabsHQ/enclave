@@ -98,10 +98,6 @@ const (
 	extPort = 443
 	// intPort is the loopback API listener, included in the child's OTLP URL.
 	intPort = 8080
-	// hostProxyPort is the vsock port gvproxy listens on. Fixed because the host
-	// side hardcodes it too (`gvproxy --listen vsock://:1024`); changing one side
-	// alone silently breaks all networking.
-	hostProxyPort = 1024
 
 	defaultViproxyIn  = "127.0.0.1:80"
 	defaultViproxyOut = "3:8002"
@@ -143,7 +139,6 @@ type Config struct {
 	FQDN             string   // Hostname the TLS cert is issued for.
 	ExtPort          uint16   // External TLS listener.
 	IntPort          uint16   // Internal loopback HTTP listener.
-	HostProxyPort    uint32   // Vsock port the host-side gvproxy listens on.
 	UseACME          bool     // Use ACME instead of self-signed TLS.
 	ACMEDirectory    string   // ACME dir override: "letsencrypt-staging" or https:// URL.
 	ACMEEmail        string   // Optional ACME account contact email.
@@ -213,7 +208,6 @@ func LoadConfig() (*Config, error) {
 		ACMECA:                takeEnv(envACMECA),
 		ExtPort:               extPort,
 		IntPort:               intPort,
-		HostProxyPort:         hostProxyPort,
 		AppWebSrv:             appWebSrv,
 		UpstreamProtocol:      strings.ToLower(takeEnvDefault(envUpstream, "auto")),
 		LogShipInterval:       logShipInterval(),
@@ -283,7 +277,7 @@ func LoadConfig() (*Config, error) {
 
 // Validate rejects an unusable config before any state is touched.
 func (c *Config) Validate() error {
-	if c.ExtPort == 0 || c.IntPort == 0 || c.HostProxyPort == 0 {
+	if c.ExtPort == 0 || c.IntPort == 0 {
 		return fmt.Errorf("config is missing port")
 	}
 	if c.FQDN == "" {

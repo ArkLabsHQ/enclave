@@ -400,7 +400,8 @@ let
         serviceConfig = {
           Type = "simple";
           RuntimeDirectory = runtimeDir;
-          ExecStart = "${pkgs.vhost-device-vsock}/bin/vhost-device-vsock --vm guest-cid=16,socket=${vsockSocket},forward-cid=1,forward-listen=8003,tx-buffer-size=65536,queue-size=1024";
+          # CID 1024 equals gvproxy's port, which previous-release dials whatever its CID.
+          ExecStart = "${pkgs.vhost-device-vsock}/bin/vhost-device-vsock --vm guest-cid=1024,socket=${vsockSocket},forward-cid=1,forward-listen=8003,tx-buffer-size=65536,queue-size=1024";
           Restart = "always";
           RestartSec = 2;
         };

@@ -38,6 +38,7 @@ development shell additionally support `aarch64-linux` and `aarch64-darwin`.
 | `examples/proxy/` | A service relaying signed enclave responses to its callers, such as arkd's GetInfo, tested end to end: the runtime's servers in front of a gRPC signer, and a TypeScript caller using buf-generated code. Separate Go module, `github.com/ArkLabsHQ/enclave/examples/proxy`. |
 | `nix/` | `buildEif` function |
 | `nix/tests/` | EIF construction and full blue/green runtime checks. |
+| `nix/qemu/` | Running enclave images under QEMU with an emulated AWS, two slots per host, for test deployments. See [`nix/qemu/README.md`](nix/qemu/README.md). |
 | `.github/workflows/` | `eif-build.yml` and `eif-publish.yml`, reusable workflows an app repo calls to build and publish its EIF. |
 
 ## Quickstart
@@ -243,7 +244,8 @@ versions with `aws s3api list-object-versions --bucket <bucket> --prefix snapsho
 
 ## Nix API
 
-The flake exports one function under `lib`.
+The flake exports `buildEif` under `lib`, and `qemuEifEnv` and `qemuSlotImage`
+for QEMU test deployments, described in [`nix/qemu/README.md`](nix/qemu/README.md).
 
 ### `lib.buildEif`
 
@@ -972,6 +974,8 @@ application proxy.
 This flake builds the EIF but does not provision or configure its host or AWS
 resources. Any deployment system may be used if it supplies the following
 interfaces.
+
+For a test deployment under QEMU, without Nitro or AWS, see [`nix/qemu/README.md`](nix/qemu/README.md).
 
 ### Host requirements
 

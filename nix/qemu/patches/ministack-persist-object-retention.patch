@@ -1,0 +1,11 @@
+--- a/ministack/services/s3.py	2026-12-01 11:58:36.623353700 +0100
++++ b/ministack/services/s3.py	2026-12-01 11:58:36.683079300 +0100
+@@ -123,6 +123,8 @@
+     "bucket_request_payment_config": _bucket_request_payment_config,
+     "bucket_object_lock": _bucket_object_lock,
+     "bucket_replication": _bucket_replication,
++    "object_retention": _object_retention,
++    "object_legal_hold": _object_legal_hold,
+ }
+ 
+ 

@@ -1,0 +1,107 @@
+# Reference stack for running enclave images under QEMU. Copy it; see nix/qemu/README.md.
+
+networks:
+  enclave:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.123.0.0/24
+
+volumes:
+  emulator-state:
+
+services:
+  emulator:
+    image: ${HOST_IMAGE:?set HOST_IMAGE}
+    command: [enclave-qemu-emulator]
+    environment:
+      ENCLAVE_QEMU_STATE_DIR: /state
+    volumes:
+      - emulator-state:/state
+    # MiniStack writes its state only on a graceful shutdown.
+    stop_grace_period: 2m
+    networks:
+      enclave:
+        ipv4_address: 10.123.0.10
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:4566/_ministack/health]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  provision:
+    image: ${HOST_IMAGE:?set HOST_IMAGE}
+    command: [enclave-qemu-provision]
+    environment:
+      ENCLAVE_NAMESPACE: ${ENCLAVE_NAMESPACE:?set ENCLAVE_NAMESPACE}
+      ENCLAVE_APP_NAME: ${ENCLAVE_APP_NAME:?set ENCLAVE_APP_NAME}
+      ENCLAVE_FQDN: ${ENCLAVE_FQDN:-}
+      ENCLAVE_QEMU_PARAMS_DIR: /params
+    volumes:
+      - ./params:/params:ro
+    networks: [enclave]
+    depends_on:
+      emulator:
+        condition: service_healthy
+
+  vsock-host:
+    image: ${HOST_IMAGE:?set HOST_IMAGE}
+    command: [enclave-qemu-host]
+    devices: [/dev/vsock]
+    security_opt: [seccomp=unconfined]
+    networks: [enclave]
+    restart: unless-stopped
+
+  slot-a:
+    image: ${SLOT_A_IMAGE:-}
+    profiles: [slot-a]
+    environment:
+      ENCLAVE_QEMU_CID: "1024"
+    devices: [/dev/kvm, /dev/vsock]
+    security_opt: [seccomp=unconfined]
+    networks: [enclave]
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+      vsock-host:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, -skf, --max-time, "5", https://127.0.0.1:8443/enclave/v1/info]
+      interval: 10s
+      timeout: 6s
+      start_period: 2m
+
+  slot-b:
+    image: ${SLOT_B_IMAGE:-}
+    profiles: [slot-b]
+    environment:
+      ENCLAVE_QEMU_CID: "1025"
+    devices: [/dev/kvm, /dev/vsock]
+    security_opt: [seccomp=unconfined]
+    networks: [enclave]
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+      vsock-host:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, -skf, --max-time, "5", https://127.0.0.1:8443/enclave/v1/info]
+      interval: 10s
+      timeout: 6s
+      start_period: 2m
+
+  router:
+    image: ${HOST_IMAGE:?set HOST_IMAGE}
+    command: [socat, "TCP-LISTEN:8443,fork,reuseaddr", "TCP:${ACTIVE_SLOT:?set ACTIVE_SLOT}:8443"]
+    environment:
+      ACTIVE_SLOT: ${ACTIVE_SLOT}
+      ENCLAVE_QEMU_GENESIS_PCR0: ${GENESIS_PCR0:-}
+      ENCLAVE_NAMESPACE: ${ENCLAVE_NAMESPACE}
+      ENCLAVE_APP_NAME: ${ENCLAVE_APP_NAME}
+    ports:
+      - "8443:8443"
+    networks: [enclave]
+    restart: unless-stopped

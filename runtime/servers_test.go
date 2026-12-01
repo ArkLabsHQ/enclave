@@ -699,6 +699,32 @@ func TestExternalMuxSeparatesRuntimeAndApplicationRoutes(t *testing.T) {
 	})
 }
 
+func TestProxiedRequestCarriesTheHTTPSScheme(t *testing.T) {
+	var scheme string
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scheme = r.Header.Get("X-Forwarded-Proto")
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	r := httptest.NewRequest(http.MethodGet, "/anything", nil)
+	r.Header.Set("X-Forwarded-Proto", "http")
+	rr := httptest.NewRecorder()
+	s.em.ServeHTTP(rr, r)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, "https", scheme)
+}
+
 type recordedSpans struct {
 	spans []sdktrace.ReadOnlySpan
 }

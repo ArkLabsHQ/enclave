@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -14,7 +15,23 @@ import (
 	"github.com/mdlayher/vsock"
 )
 
+const (
+	// vsockCIDAny is VMADDR_CID_ANY, the wildcard for binding, not a guest CID.
+	vsockCIDAny uint32 = math.MaxUint32
+
+	// Shared host vsock services; a derived gvproxy port must avoid these.
+	hostIMDSPort      = 8002
+	hostHeartbeatPort = 9000
+)
+
 func StartNetorking(ctx context.Context, cfg Config) error {
+	cid, err := networkingCID(vsock.ContextID)
+	if err != nil {
+		return err
+	}
+	slog.Info("discovered enclave networking", "enclave_cid", cid,
+		"host_vsock_endpoint", fmt.Sprintf("%d:%d", nitriding.ParentCID, cid))
+
 	// EIF rootfs doesn't symlink /etc/resolv.conf to gvproxy's DNS; write it directly.
 	if err := os.WriteFile(
 		"/etc/resolv.conf",
@@ -38,9 +55,33 @@ func StartNetorking(ctx context.Context, cfg Config) error {
 		}
 	}
 
-	go nitriding.RunNetworking(ctx, cfg.HostProxyPort)
+	go nitriding.RunNetworking(ctx, cid)
 
 	return nil
+}
+
+// The launcher assigns the enclave CID and runs its gvproxy on the same vsock port.
+func networkingCID(contextID func() (uint32, error)) (uint32, error) {
+	cid, err := contextID()
+	if err != nil {
+		return 0, fmt.Errorf(
+			"read enclave CID for networking: check /dev/vsock and the host launch assignment: %w",
+			err,
+		)
+	}
+	if cid <= nitriding.ParentCID || cid == vsockCIDAny {
+		return 0, fmt.Errorf(
+			"enclave CID %d is reserved: assign a guest CID and matching host gvproxy listener",
+			cid,
+		)
+	}
+	if cid == hostIMDSPort || cid == hostHeartbeatPort {
+		return 0, fmt.Errorf(
+			"enclave CID %d conflicts with a shared host vsock service: choose another CID",
+			cid,
+		)
+	}
+	return cid, nil
 }
 
 // startViproxy launches the in-process IMDS forwarder

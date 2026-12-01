@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/fxamacker/cbor/v2"
@@ -131,6 +132,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid UPSTREAM_LOGS_URL %q: %v", upstreamLogs, err)
 	}
+	otlpMaxRecords, err := strconv.Atoi(envOrDefault("OTLP_MAX_RECORDS", "0"))
+	if err != nil || otlpMaxRecords < 0 {
+		log.Fatalf("invalid OTLP_MAX_RECORDS %q", os.Getenv("OTLP_MAX_RECORDS"))
+	}
 
 	errCh := make(chan error, 4)
 
@@ -144,7 +149,7 @@ func main() {
 		errCh <- runMockIAM(iamListen, iamDenyFile)
 	}()
 	go func() {
-		errCh <- runOTLPReceiver(otlpListen, logsUpstream)
+		errCh <- runOTLPReceiver(otlpListen, logsUpstream, otlpMaxRecords)
 	}()
 
 	log.Fatal(<-errCh)

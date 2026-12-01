@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [e2e, e2e-upgrade]
+        check: [e2e, e2e-upgrade, qemu-deployment]
     steps:
       - uses: actions/checkout@v6
 

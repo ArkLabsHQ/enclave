@@ -33,30 +33,30 @@ var authorizationPattern = regexp.MustCompile(
 		`SignedHeaders=([a-z0-9;-]+), Signature=[0-9a-f]{64}$`)
 
 type otlpStore struct {
-	mu      sync.Mutex
-	records []otlpRecord
+	mu sync.Mutex
+	// maxRecords caps each signal's records, dropping the oldest; 0 keeps them all.
+	maxRecords int
+	bySignal   map[string][]otlpRecord
 }
 
 func (s *otlpStore) add(r otlpRecord) {
 	s.mu.Lock()
-	s.records = append(s.records, r)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	records := append(s.bySignal[r.Signal], r)
+	if s.maxRecords > 0 && len(records) > s.maxRecords {
+		records = records[len(records)-s.maxRecords:]
+	}
+	s.bySignal[r.Signal] = records
 }
 
 func (s *otlpStore) list(signal string) []otlpRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := []otlpRecord{}
-	for _, r := range s.records {
-		if r.Signal == signal {
-			out = append(out, r)
-		}
-	}
-	return out
+	return append([]otlpRecord{}, s.bySignal[signal]...)
 }
 
-func runOTLPReceiver(listenAddr string, upstreamLogs *url.URL) error {
-	store := &otlpStore{}
+func runOTLPReceiver(listenAddr string, upstreamLogs *url.URL, maxRecords int) error {
+	store := &otlpStore{maxRecords: maxRecords, bySignal: map[string][]otlpRecord{}}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {

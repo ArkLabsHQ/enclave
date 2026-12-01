@@ -38,6 +38,7 @@ development shell additionally support `aarch64-linux` and `aarch64-darwin`.
 | `examples/proxy/` | A service relaying signed enclave responses to its callers, such as arkd's GetInfo, tested end to end: the runtime's servers in front of a gRPC signer, and a TypeScript caller using buf-generated code. Separate Go module, `github.com/ArkLabsHQ/enclave/examples/proxy`. |
 | `nix/` | `buildEif` function |
 | `nix/tests/` | EIF construction and full blue/green runtime checks. |
+| `nix/qemu/` | Running enclave images under QEMU with an emulated AWS, two slots per host, for test deployments. See [`nix/qemu/README.md`](nix/qemu/README.md). |
 | `.github/workflows/` | `eif-build.yml` and `eif-publish.yml`, reusable workflows an app repo calls to build and publish its EIF. |
 
 ## Quickstart
@@ -131,7 +132,7 @@ interfaces are documented under [Deployment](#deployment).
 
 | Endpoint | Direction | Purpose |
 |---|---|---|
-| vsock CID 3:1024 | enclave to host | gvproxy L2 network |
+| vsock CID 3:`<enclave CID>` | enclave to host | gvproxy L2 network |
 | vsock CID 3:8002 | enclave to host | IMDS forwarding |
 | vsock CID 3:9000 | EIF init to host | boot heartbeat |
 | TCP :443 | public to enclave | TLS, runtime API, application proxy |
@@ -243,7 +244,8 @@ versions with `aws s3api list-object-versions --bucket <bucket> --prefix snapsho
 
 ## Nix API
 
-The flake exports one function under `lib`.
+The flake exports `buildEif` under `lib`, and `qemuEifEnv` and `qemuSlotImage`
+for QEMU test deployments, described in [`nix/qemu/README.md`](nix/qemu/README.md).
 
 ### `lib.buildEif`
 
@@ -334,6 +336,7 @@ measurement. A subset can be overridden at runtime from SSM.
 | `ENCLAVE_DEV` | `false` | Selects development retention periods, write timeout, clock-sync interval and unlocked KMS policy, as listed below. Attestation signature verification remains enabled. See [Security notes](#security-notes). |
 | `ENCLAVE_INSECURE_VERIFY_SKIPPED` | `false` | Skips COSE signature and certificate chain verification of attestation documents only when `ENCLAVE_DEV=true`. Ignored entirely in production, including malformed values. For QEMU-based tests only. Baked into the EIF, never read from the SSM overlay. |
 | `ENCLAVE_VERIFY_CLOCK_SOURCE` | `true` | Requires the system clock source to be `kvm-clock`. Can be enabled or disabled in either production or dev mode. Baked into the EIF, never read from the SSM overlay. |
+| `ENCLAVE_CLOCK_SYNC_SKIPPED` | `false` | Starts no clock sync, so the enclave needs no `/dev/ptp0`, only when `ENCLAVE_DEV=true`. Ignored entirely in production, including malformed values. For hosts that cannot provide a PTP device, such as QEMU without KVM. Baked into the EIF, never read from the SSM overlay. |
 | `ENCLAVE_PREVIOUS_PCR0` | required | Predecessor PCR0 for migration, or `genesis` for a fresh deployment. Measured and not SSM-overridable; see [Boot paths](#boot-paths). |
 | `ENCLAVE_SECRETS_CONFIG` | empty | JSON array of managed static secrets. Schema below. |
 | `ENCLAVE_AWS_REGION` | `us-east-1` | Region for all AWS SDK clients. |
@@ -369,10 +372,11 @@ credentials. `ENCLAVE_VIPROXY_ENABLED` has been removed; setting it to `false`
 has no effect. The listen and target addresses remain configurable through
 `ENCLAVE_VIPROXY_IN_ADDRS` and `ENCLAVE_VIPROXY_OUT_ADDRS`.
 
-The external TLS listener (443), the internal loopback listener (8080) and the
-host vsock port gvproxy listens on (1024) are fixed. The last of those is
-hardcoded on the host side too, so a value only the enclave knew about would
-silently break networking.
+The external TLS listener (443) and the internal loopback listener (8080) are
+fixed. The host vsock port gvproxy listens on is not configuration: the runtime
+reads its own CID at boot and dials that port, so the launcher sets both by
+assigning the CID. The CID is not measured, and the same EIF runs in any host
+slot.
 
 ### Migration
 
@@ -402,7 +406,9 @@ The runtime hard-steps the clock onto the PTP hardware clock at startup, then
 runs a PI servo that corrects frequency drift every five minutes in production
 or every five seconds with `ENCLAVE_DEV=true`. Offsets above 100 ms trigger
 another hard-step. `/dev/ptp0` is mandatory even when clock-source verification
-is disabled; the boot fails without it.
+is disabled; the boot fails without it. The one exception is a dev image built
+with `ENCLAVE_CLOCK_SYNC_SKIPPED=true`: it starts no clock sync and keeps the
+clock the guest kernel gives it.
 
 ### Telemetry
 
@@ -701,8 +707,8 @@ Set `/prod/wallet/enclave/env/ENCLAVE_FQDN` separately for the runtime's TLS cer
 The overlay cannot change the runtime's captured identity, lineage or security
 settings: `ENCLAVE_NAMESPACE`, `ENCLAVE_APP_NAME`, `ENCLAVE_SECRETS_CONFIG`,
 `ENCLAVE_INHERIT_SECRETS_CONFIG`, `ENCLAVE_DEV`, `ENCLAVE_MIGRATION_COOLDOWN`,
-`ENCLAVE_VERIFY_CLOCK_SOURCE`, `ENCLAVE_INSECURE_VERIFY_SKIPPED` and
-`ENCLAVE_PREVIOUS_PCR0`. Changing those runtime settings requires rebuilding the
+`ENCLAVE_VERIFY_CLOCK_SOURCE`, `ENCLAVE_INSECURE_VERIFY_SKIPPED`,
+`ENCLAVE_CLOCK_SYNC_SKIPPED` and `ENCLAVE_PREVIOUS_PCR0`. Changing those runtime settings requires rebuilding the
 image. `ENCLAVE_DEV` selects the KMS lock posture and Object Lock retentions;
 neither has a separate environment-variable override.
 
@@ -972,12 +978,19 @@ This flake builds the EIF but does not provision or configure its host or AWS
 resources. Any deployment system may be used if it supplies the following
 interfaces.
 
+For a test deployment under QEMU, without Nitro or AWS, see [`nix/qemu/README.md`](nix/qemu/README.md).
+
 ### Host requirements
 
 - Launch the EIF with AWS Nitro Enclaves and allocate sufficient CPU and memory.
 - Make `/dev/nsm` and `/dev/ptp0` available inside the enclave.
-- Run gvproxy at host CID 3, vsock port 1024, with outbound connectivity to the
-  configured AWS endpoints and any application dependencies.
+- Give each enclave on a host its own CID, and run one gvproxy per enclave at
+  host CID 3 on the vsock port equal to that CID, with outbound connectivity to
+  the configured AWS endpoints and any application dependencies. Do not use
+  CIDs 0 to 3 or 4294967295, the shared service ports 8002 and 9000, or another
+  host vsock listener's port; the enclave refuses to boot on the reserved ones.
+  An EIF built before CID discovery dials port 1024 whatever its CID, so give
+  it CID 1024.
 - Forward IMDS from host CID 3, vsock port 8002, to the host's instance metadata
   service so the runtime can obtain AWS credentials.
 - Answer the EIF boot heartbeat at host CID 3, vsock port 9000.

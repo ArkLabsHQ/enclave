@@ -36,6 +36,8 @@
             pkgs = import nixpkgs { inherit system; };
           }
         );
+
+      qemu = import ./nix/qemu { inherit self; };
     in
     {
       packages =
@@ -74,6 +76,7 @@
               eif-blue = (import ./nix/tests { inherit pkgs system self previous-release; }).eif-blue;
               eif-green = (import ./nix/tests { inherit pkgs system self previous-release; }).eif-green;
             }
+            // qemu.packages pkgs
           ))
           (
             forSystems allSystems (
@@ -134,10 +137,12 @@
             previous-release
             ;
         }).checks
+        // qemu.checks pkgs
       );
 
       lib = {
         buildEif = import ./nix/build-eif.nix { inherit self aws-nitro-util; };
+        inherit (qemu.lib) qemuEifEnv qemuSlotImage;
       };
     };
 }

@@ -1,0 +1,11 @@
+# For a short trial on a host without /dev/kvm: software emulation. See "Without KVM" in nix/qemu/README.md.
+
+services:
+  slot-a:
+    devices: !override [/dev/vsock]
+    environment:
+      ENCLAVE_QEMU_ACCEL: tcg
+  slot-b:
+    devices: !override [/dev/vsock]
+    environment:
+      ENCLAVE_QEMU_ACCEL: tcg

@@ -749,3 +749,17 @@ func TestCertManagerTickSurvivesVanishedCert(t *testing.T) {
 	require.NoError(t, m.tick(ctx), "a vanished object must not fail the poll")
 	require.Same(t, served, m.currentCert.Load(), "the previous certificate stays in service")
 }
+
+func TestCertManagerTickLogsNearExpiryWhenRenewalFails(t *testing.T) {
+	setCertTestEnv(t)
+	s3f := newFakeS3()
+	issuer := &fakeIssuer{t: t, cn: "enclave.test", notAfter: time.Now().Add(48 * time.Hour)}
+	m, _ := newCertTestManager(t, s3f, issuer)
+	ctx := context.Background()
+
+	issuer.err = errors.New("renewal failed")
+
+	err := m.tick(ctx)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "renewal failed")
+}

@@ -45,7 +45,7 @@
             {
               runtime = pkgs.buildGoModule (finalAttrs: {
                 pname = "runtime";
-                version = "0.1.0";
+                version = "0.2.2";
                 # Only these directories, so unrelated edits do not rebuild the runtime.
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
@@ -81,7 +81,7 @@
               {
                 cli = pkgs.buildGoModule (finalAttrs: {
                   pname = "enclave-cli";
-                  version = "0.1.0";
+                  version = "0.2.2";
                   src = ./.;
                   subPackages = [ "cmd/enclave" ];
                   vendorHash = "sha256-kaRn8fuWj4pTeMqpyjkukX86S0+G3HBZbmIPPCjOB2U=";

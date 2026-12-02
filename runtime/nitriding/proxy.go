@@ -4,6 +4,7 @@ package nitriding
 // https://github.com/containers/gvisor-tap-vsock/blob/main/cmd/vm/main_linux.go
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -180,13 +181,15 @@ func rx(conn io.Writer, tap io.Reader, errCh chan error) {
 
 func tx(conn io.Reader, tap io.Writer, errCh chan error) {
 	elog.Println("Waiting for frames from host.")
+	// One read drains every queued frame (up to the 256 KiB vsock window), not two per frame.
+	hostFrames := bufio.NewReaderSize(conn, 256<<10)
 	buf := make(
 		[]byte,
 		frameSizeLen+frameLen,
 	) // Two bytes for the frame length plus the frame itself
 
 	for {
-		n, err := io.ReadFull(conn, buf[:frameSizeLen])
+		n, err := io.ReadFull(hostFrames, buf[:frameSizeLen])
 		if err != nil {
 			errCh <- fmt.Errorf("failed to read length from host: %w", err)
 			return
@@ -197,7 +200,7 @@ func tx(conn io.Reader, tap io.Writer, errCh chan error) {
 		}
 		size := int(binary.LittleEndian.Uint16(buf[:frameSizeLen]))
 
-		n, err = io.ReadFull(conn, buf[frameSizeLen:size+frameSizeLen])
+		n, err = io.ReadFull(hostFrames, buf[frameSizeLen:size+frameSizeLen])
 		if err != nil {
 			errCh <- fmt.Errorf("failed to read payload from host: %w", err)
 			return

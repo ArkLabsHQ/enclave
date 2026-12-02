@@ -60,7 +60,8 @@ func configureTapIface() error {
 		return fmt.Errorf("failed to set link address: %w", err)
 	}
 
-	if err := l.SetLinkMTU(1500); err != nil {
+	// Fewer, larger frames over the vsock; the host's gvproxy needs stack.mtu 9000 to match.
+	if err := l.SetLinkMTU(9000); err != nil {
 		return fmt.Errorf("failed to set link MTU: %w", err)
 	}
 

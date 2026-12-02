@@ -44,6 +44,16 @@ spends blocked writing to it, and the tunnel setups that fail or drop. The
 runtime exports them as `enclave_runtime_vsock_*` metrics.
 Re-apply them when syncing to a newer upstream.
 
+**`proxy.go` — buffered vsock reads in `tx`.** Upstream reads each frame with two
+`io.ReadFull` calls on the vsock connection: two syscalls per frame and, on the
+4.14 enclave kernel, a credit-update packet back to the host after each. A 256 KiB
+`bufio.Reader` drains every queued frame in one read. Re-apply when syncing.
+
+**`system_linux.go` — tap0 MTU 9000 instead of 1500.** The tunnel's cost is per
+frame, so larger frames carry more per vsock packet. The host's gvproxy must set
+`stack.mtu: 9000` for TCP to use it; with 1500 there, TCP falls back to 1460-byte
+segments. Re-apply when syncing.
+
 ## Syncing to a newer upstream
 
 1. `git diff --stat v1.4.2..<new-tag> -- '*.go' ':!main*' ':!system_darwin*'` against

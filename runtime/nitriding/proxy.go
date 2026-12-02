@@ -181,7 +181,7 @@ func rx(conn io.Writer, tap io.Reader, errCh chan error) {
 
 func tx(conn io.Reader, tap io.Writer, errCh chan error) {
 	elog.Println("Waiting for frames from host.")
-	// One read drains every queued frame (up to the 256 KiB vsock window), not two per frame.
+	// Buffer reads so one vsock read can batch multiple frames.
 	hostFrames := bufio.NewReaderSize(conn, 256<<10)
 	buf := make(
 		[]byte,

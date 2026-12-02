@@ -47,7 +47,7 @@ Re-apply them when syncing to a newer upstream.
 **`proxy.go` — buffered vsock reads in `tx`.** Upstream reads each frame with two
 `io.ReadFull` calls on the vsock connection: two syscalls per frame and, on the
 4.14 enclave kernel, a credit-update packet back to the host after each. A 256 KiB
-`bufio.Reader` drains every queued frame in one read. Re-apply when syncing.
+`bufio.Reader` lets one vsock read batch multiple frames. Re-apply when syncing.
 
 **`system_linux.go` — tap0 MTU 9000 instead of 1500.** The tunnel's cost is per
 frame, so larger frames carry more per vsock packet. The host's gvproxy must set

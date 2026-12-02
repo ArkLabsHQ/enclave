@@ -980,8 +980,8 @@ interfaces.
   configured AWS endpoints and any application dependencies.
 - Set gvproxy's MTU to 9000 (`stack.mtu: 9000` in its config file, or `-mtu 9000`)
   to match the enclave's tap0. With gvproxy's default of 1500 the tunnel still
-  works, but TCP falls back to 1460-byte segments and bulk transfers run about 3x
-  slower, because the tunnel's cost is per frame.
+  works, but TCP falls back to 1460-byte segments, requiring more frames and more
+  processing overhead for bulk transfers.
 - Forward IMDS from host CID 3, vsock port 8002, to the host's instance metadata
   service so the runtime can obtain AWS credentials.
 - Answer the EIF boot heartbeat at host CID 3, vsock port 9000.

@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [master]
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -16,4 +17,5 @@ jobs:
     with:
       environments: '["blue","green"]'
       app_name: testapp
+      version_flake_attr: cli
       upload_images: false

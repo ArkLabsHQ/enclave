@@ -849,7 +849,7 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 		{
 			name:   "rejects an authenticated snapshot naming another bucket",
 			modify: func(a *adoption) { a.bucket = "other-snapshot-bucket" },
-			msg:    "handoff snapshot bucket does not match configured snapshot bucket",
+			msg:    "attested migration intent names another bucket",
 		},
 		{
 			name:   "refuses when no intent was ever recorded",

@@ -714,6 +714,17 @@ func (m *migrator) respondToChallenge(ctx context.Context) error {
 	if published == "" || published == m.answeredChallenge {
 		return nil
 	}
+	// An aborted candidate answers nothing until the operator deletes the abort.
+	abortParam := m.cfg.migrationResponseParam(predecessor, migrationAbortResponse)
+	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam)
+	if err != nil {
+		return fmt.Errorf("read migration abort: %w", err)
+	}
+	if strings.EqualFold(abortedPCR0, m.pcr0) {
+		slog.Warn("candidate: migration aborted, not answering the challenge",
+			"predecessor_pcr0", prefix16(predecessor))
+		return nil
+	}
 	// Answer only challenges attested by the predecessor itself.
 	challenge, err := m.verifyMigrationChallenge(published, predecessor)
 	if err != nil {

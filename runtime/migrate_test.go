@@ -1902,3 +1902,85 @@ func TestMigrationStatusSerialize(t *testing.T) {
 	_, err := (&MigrationStatus{State: migrationStateCoolingDown, TargetPCR0: "ab"}).Serialize()
 	require.Error(t, err)
 }
+
+// A candidate named by the abort parameter leaves the challenge unanswered.
+func TestCandidateAnswersUnlessAborted(t *testing.T) {
+	candidate := strings.Repeat("ab", 48)
+	for _, tc := range []struct {
+		name string
+		// abort is the operator's abort parameter.
+		abort string
+		// want is the target the predecessor adopts.
+		want string
+	}{
+		{name: "no abort", want: candidate},
+		{name: "abort names another target", abort: strings.Repeat("cd", 48), want: candidate},
+		{name: "abort names the candidate", abort: candidate, want: ""},
+		{name: "abort in upper case", abort: strings.ToUpper(candidate), want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, adoptedAfterCandidatePoll(t, tc.abort))
+		})
+	}
+}
+
+// Deleting the abort parameter is all it takes to resume the candidate.
+func TestAbortedCandidateAnswersOnceAbortDeleted(t *testing.T) {
+	ctx := context.Background()
+	fx := newMigrationIntentFixture(t)
+	ssmf := &fakeSSM{params: map[string]string{}}
+	predecessor := strings.Repeat("11", 48)
+	cfg := successorTestCfg(predecessor)
+	m := &migrator{cfg: cfg, nsm: fx.nsm, pcr0: fx.source, ssm: NewSSM(ssmf)}
+	issuer := successorMigrator(t, cfg, fx.signer, mustDecodeHex(t, predecessor))
+	issuer.pcr0, issuer.ssm = predecessor, m.ssm
+	abort := cfg.migrationResponseParam(predecessor, migrationAbortResponse)
+	_, err := issuer.issueMigrationChallenge(ctx)
+	require.NoError(t, err)
+	require.NoError(t, m.respondToChallenge(ctx))
+
+	// The operator aborts and the predecessor rotates: the old answer is stale.
+	ssmf.params[abort] = fx.source
+	challenge, err := issuer.issueMigrationChallenge(ctx)
+	require.NoError(t, err)
+	require.NoError(t, m.respondToChallenge(ctx))
+	responses, err := issuer.ssm.ListParams(ctx, cfg.migrationResponseParam(predecessor, ""))
+	require.NoError(t, err)
+	adopted, err := issuer.verifyChallengeResponses(ctx, challenge, responses)
+	require.NoError(t, err)
+	require.Empty(t, adopted)
+
+	// With the abort deleted the candidate answers the same challenge.
+	delete(ssmf.params, abort)
+	require.NoError(t, m.respondToChallenge(ctx))
+	responses, err = issuer.ssm.ListParams(ctx, cfg.migrationResponseParam(predecessor, ""))
+	require.NoError(t, err)
+	adopted, err = issuer.verifyChallengeResponses(ctx, challenge, responses)
+	require.NoError(t, err)
+	require.Equal(t, fx.source, adopted)
+}
+
+// adoptedAfterCandidatePoll sets the abort parameter, polls once as the candidate
+// and returns the target the predecessor adopts.
+func adoptedAfterCandidatePoll(t *testing.T, abort string) string {
+	t.Helper()
+	ctx := context.Background()
+	fx := newMigrationIntentFixture(t)
+	ssmf := &fakeSSM{params: map[string]string{}}
+	predecessor := strings.Repeat("11", 48)
+	cfg := successorTestCfg(predecessor)
+	m := &migrator{cfg: cfg, nsm: fx.nsm, pcr0: fx.source, ssm: NewSSM(ssmf)}
+	issuer := successorMigrator(t, cfg, fx.signer, mustDecodeHex(t, predecessor))
+	issuer.pcr0, issuer.ssm = predecessor, m.ssm
+	challenge, err := issuer.issueMigrationChallenge(ctx)
+	require.NoError(t, err)
+	ssmf.params[cfg.migrationResponseParam(predecessor, migrationAbortResponse)] = abort
+
+	require.NoError(t, m.respondToChallenge(ctx))
+
+	responses, err := issuer.ssm.ListParams(ctx, cfg.migrationResponseParam(predecessor, ""))
+	require.NoError(t, err)
+	adopted, err := issuer.verifyChallengeResponses(ctx, challenge, responses)
+	require.NoError(t, err)
+	return adopted
+}

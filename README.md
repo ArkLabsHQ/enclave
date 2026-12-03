@@ -1151,8 +1151,11 @@ answer wins. Predecessor replicas share the challenge and intent chain.
    serving the application or attestation endpoint.
 3. Check `migration.target_pcr0` on the predecessor's `/enclave/v1/info` during
    the cooldown. To abort, write that target PCR0 to
-   `/<namespace>/<app>/enclave/MigrationResponse/<predecessor PCR0>/abort` and
-   stop the candidate. The predecessor records the abort in its intent log.
+   `/<namespace>/<app>/enclave/MigrationResponse/<predecessor PCR0>/abort`.
+   The predecessor records the abort in its intent log. While the parameter
+   names the candidate, the candidate answers no further challenge, so it is
+   not requested again while it runs. To retry the same image, delete the
+   parameter; otherwise stop the candidate.
    If different requests, or a request and an abort, are recorded for the same
    sequence at the same instant, `/enclave/v1/info` reports `migration.state`
    as `ambiguous` and lists `migration.ambiguous_targets`. The migration stays

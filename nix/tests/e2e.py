@@ -15,6 +15,7 @@ LOG_PREFIX = "/ark/e2e/dev/testapp/enclave"
 INSTANCE_ID = "i-0e2ce2ce2ce2ce2ce"
 BACKDATE_SECONDS = 48 * 3600
 INTENT_KEY = f"migration-intent/{BLUE_PCR0}/{1:020d}"
+ABORT_PARAM = f"/ark/e2e/dev/testapp/enclave/MigrationResponse/{BLUE_PCR0}/abort"
 # Scalar 2 matches Blue's baked publicKey pin in default.nix.
 BLUE_THIRD_SECRET = "00" * 31 + "02"
 # Scalar 1 matches Green's baked publicKey pin in default.nix.
@@ -573,8 +574,43 @@ for node in BLUES:
 # A request releases nothing: the handoff exists only once it is finalised.
 assert finalised_handoffs(BLUE_PCR0) == []
 
+with subtest("an aborted candidate stops answering until the abort is deleted"):
+    # The operator aborts during the cooldown and leaves the greens running.
+    cloud(f"ssm put-parameter --name {ABORT_PARAM} --type String --value {GREEN_PCR0}")
+    for node in BLUES:
+        node.wait_until_succeeds(
+            "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+            "| jq -e '.migration.state == \"aborted\"'",
+            timeout=60,
+        )
+    # Each green declines the next challenge while the abort names it.
+    for node in GREENS:
+        node.wait_until_succeeds(
+            "tr -d '\\000' </var/log/enclave-console.log "
+            "| grep -F 'migration aborted, not answering the challenge'",
+            timeout=180,
+        )
+    # A blue may request and abort once more from the answer the greens had
+    # already published. After that it has nothing to adopt: six polls add no record.
+    time.sleep(30)
+    for node in BLUES:
+        node.wait_until_succeeds(
+            "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+            "| jq -e '.migration.state == \"aborted\" and .migration.sequence <= 4'",
+            timeout=60,
+        )
+    # Deleting the abort resumes the same greens: a blue requests them again.
+    cloud(f"ssm delete-parameter --name {ABORT_PARAM}")
+    for node in BLUES:
+        node.wait_until_succeeds(
+            "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+            f"| jq -e --arg p '{GREEN_PCR0}' "
+            "'.migration.state == \"cooling_down\" and .migration.target_pcr0 == $p'",
+            timeout=120,
+        )
+
 # Both blues may publish the same request. Replay the earliest genuine version
-# byte-for-byte; it is the one that determines the cooldown's start.
+# of the first one, now aborted, byte-for-byte.
 genuine = intent_versions()
 assert genuine, "no genuine migration intent was published"
 first_intent = min(genuine, key=lambda v: datetime.fromisoformat(v["LastModified"]))

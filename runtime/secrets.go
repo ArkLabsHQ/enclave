@@ -23,7 +23,7 @@ import (
 
 const (
 	derivedSecretSalt        = "enclave.derived-secret.v1"
-	maxStaticSecrets         = migrationPCRIndex - 16
+	maxStaticSecrets         = 15 // PCR16 to PCR30
 	signingKeyExpansionBytes = 255 * sha256.Size
 
 	// The runtime/ derivation namespace is reserved for internal keys. Static
@@ -234,7 +234,7 @@ func (sm SecretsMetadata) validateStatic(reserved map[string]bool) error {
 // ExtendPCRRegistersWithStaticSecrets commits each secret pubkey hash to PCR(16+i).
 func ExtendPCRRegistersWithStaticSecrets(nsm NSM, secrets []StaticSecret) error {
 	if len(secrets) > maxStaticSecrets {
-		return fmt.Errorf("at most %d static secrets fit before migration PCR31", maxStaticSecrets)
+		return fmt.Errorf("at most %d static secrets fit in PCR16–PCR30", maxStaticSecrets)
 	}
 	for i, s := range secrets {
 		pcrIndex := uint(16) + uint(i)
@@ -262,11 +262,8 @@ func ExtendPCRRegistersWithStaticSecrets(nsm NSM, secrets []StaticSecret) error 
 		pubkeyBytes := privKey.PubKey().SerializeCompressed()
 		hash := sha256.Sum256(pubkeyBytes)
 
-		if err := nsm.ExtendPCR(pcrIndex, hash[:]); err != nil {
-			return fmt.Errorf("extend PCR%d with secret %q pubkey: %w", pcrIndex, s.Name, err)
-		}
-		if err := nsm.LockPCR(pcrIndex); err != nil {
-			return fmt.Errorf("lock PCR%d after secret %q: %w", pcrIndex, s.Name, err)
+		if err := nsm.CommitPCR(pcrIndex, hash[:]); err != nil {
+			return fmt.Errorf("commit secret %q pubkey to PCR%d: %w", s.Name, pcrIndex, err)
 		}
 	}
 	return nil

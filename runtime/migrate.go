@@ -22,9 +22,7 @@ import (
 	"github.com/fxamacker/cbor/v2"
 )
 
-// migrationPCRIndex stores the successor-PCR0 handoff commitment.
 const (
-	migrationPCRIndex          = migration.TargetPCRIndex
 	successorClaimSchemaV1     = "enclave.successor_claim.v1"
 	migrationChallengeSchemaV1 = "enclave.migration_challenge.v1"
 )
@@ -636,15 +634,9 @@ func (m *migrator) handOffToSuccessor(
 		return err
 	}
 
-	targetPCR0, targetPCR0Bytes, err := normalizePCR0(status.TargetPCR0)
+	targetPCR0, _, err := normalizePCR0(status.TargetPCR0)
 	if err != nil {
 		return fmt.Errorf("migration intent has invalid target PCR0: %w", err)
-	}
-
-	// The finalised intent's attestation is the transition receipt, so PCR31
-	// must be committed before it.
-	if err := m.nsm.CommitPCR(migrationPCRIndex, targetPCR0Bytes); err != nil {
-		return fmt.Errorf("failed to commit new PCR0 to PCR31: %w", err)
 	}
 
 	migrationKMS, err := m.kms.CreateMigrationKMS(ctx, targetPCR0)

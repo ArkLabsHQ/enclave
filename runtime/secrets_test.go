@@ -302,7 +302,8 @@ func TestExtendPCRRegistersWithStaticSecrets(t *testing.T) {
 		require.Equal(t, hash[:], requireExtendPCR(t, session, uint(16+i)).Data)
 	}
 	require.Equal(t, map[uint]bool{16: true, 17: true}, session.locks)
-	require.Len(t, session.requests, 4)
+	// Each commit describes, extends and locks its PCR.
+	require.Len(t, session.requests, 6)
 
 	t.Run("too many secrets", func(t *testing.T) {
 		session := newFakeNSM(t).withPCRs(nil).session

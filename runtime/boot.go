@@ -530,10 +530,7 @@ func (m *migrationBoot) verifySnapshot(
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("failed to build snapshot root: %w", err)
 	}
-	if err := verifyStateReceipt(
-		b.nsm, snapshot.transitionReceipt, snapshotRoot,
-		transitionPCRs(snapshot.predecessorPCR0, config.currentPCR0),
-	); err != nil {
+	if err := snapshot.verifyTransitionReceipt(b.nsm, snapshotRoot); err != nil {
 		return Snapshot{}, fmt.Errorf("invalid transition receipt: %w", err)
 	}
 	if !strings.EqualFold(config.cfg.PreviousPCR0, snapshot.predecessorPCR0) {

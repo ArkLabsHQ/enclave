@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	kmscmd "github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -241,30 +242,96 @@ func TestVerifyStateOriginReceipt(t *testing.T) {
 	}
 }
 
-func TestVerifyStateOriginReceiptMigrationPCR31(t *testing.T) {
-	prevPCR0 := bytes.Repeat([]byte{0x99}, 48)
-	ownPCR0 := bytes.Repeat([]byte{0xab}, 48)
-	stateRoot := []byte("successor-state-root")
-	pcr31 := pcrExtendFromZero(ownPCR0)
-	snapshot := testGenerationSnapshot(ownPCR0, prevPCR0, "key-1")
-	att := newFakeNSM(t).attest(map[uint][]byte{
-		0:                 prevPCR0,
-		migrationPCRIndex: pcr31,
-	}, time.Now(), transitionReceiptPayload(t, snapshot, stateRoot))
-	verifier := NewNSM(OpenDefault, WithAttestationRoots(att.roots))
+func TestVerifyTransitionReceipt(t *testing.T) {
+	predecessorPCR0 := bytes.Repeat([]byte{0x99}, 48)
+	targetPCR0 := bytes.Repeat([]byte{0xab}, 48)
+	migrationSnapshot := testGenerationSnapshot(targetPCR0, predecessorPCR0, "key-1")
+	migrationSnapshotRoot, err := migrationSnapshot.root(testCfg)
+	require.NoError(t, err)
+	handoff := transitionReceiptPayload(t, migrationSnapshot, migrationSnapshotRoot)
 
-	require.NoError(t, verifyStateReceipt(
-		verifier, att.docB64, stateRoot,
-		transitionPCRs(hex.EncodeToString(prevPCR0), ownPCR0),
-	))
-	require.Error(t, verifyStateReceipt(
-		verifier, att.docB64, stateRoot,
-		transitionPCRs(hex.EncodeToString(prevPCR0), bytes.Repeat([]byte{0x33}, 48)),
-	))
-	require.Error(t, verifyStateReceipt(
-		verifier, att.docB64, []byte("another-state-root"),
-		transitionPCRs(hex.EncodeToString(prevPCR0), ownPCR0),
-	))
+	for _, tc := range []struct {
+		name        string
+		alterIntent func(*migrationIntentUserDataV1)
+		wantErr     string
+	}{
+		{
+			name: "accepts a handoff of the snapshot",
+		},
+		{
+			name: "rejects another schema with the same snapshot root",
+			alterIntent: func(intent *migrationIntentUserDataV1) {
+				intent.Schema = "enclave.other.v1"
+			},
+			wantErr: "unexpected transition receipt schema",
+		},
+		{
+			name: "rejects a request with the same snapshot root",
+			alterIntent: func(intent *migrationIntentUserDataV1) {
+				intent.Action = migrationIntentRequested
+			},
+			wantErr: "attested migration intent is not finalised",
+		},
+		{
+			name: "rejects an abort with the same snapshot root",
+			alterIntent: func(intent *migrationIntentUserDataV1) {
+				intent.Action = migrationIntentAborted
+			},
+			wantErr: "attested migration intent is not finalised",
+		},
+		{
+			name: "rejects another target with the same snapshot root",
+			alterIntent: func(intent *migrationIntentUserDataV1) {
+				intent.TargetPCR0 = strings.Repeat("33", 48)
+			},
+			wantErr: "attested migration intent targets another PCR0",
+		},
+		{
+			name: "rejects another bucket with the same snapshot root",
+			alterIntent: func(intent *migrationIntentUserDataV1) {
+				intent.BucketName = "another-bucket"
+			},
+			wantErr: "attested migration intent names another bucket",
+		},
+		{
+			name: "rejects a handoff of another snapshot",
+			alterIntent: func(intent *migrationIntentUserDataV1) {
+				intent.FinalisedSnapshotRoot = []byte("another-state-root")
+			},
+			wantErr: "attested migration intent finalises another snapshot",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var intent migrationIntentUserDataV1
+			require.NoError(t, cbor.Unmarshal(handoff, &intent))
+			if tc.alterIntent != nil {
+				tc.alterIntent(&intent)
+			}
+			payload, err := migration.EncodeUserData(intent)
+			require.NoError(t, err)
+			signer := newFakeNSM(t)
+			transition := signer.attest(map[uint][]byte{0: predecessorPCR0}, time.Now(), payload)
+			verifier := NewNSM(OpenDefault, WithAttestationRoots(transition.roots))
+			snapshot := migrationSnapshot
+			snapshot.transitionReceipt = transition.docB64
+
+			receiptErr := snapshot.verifyTransitionReceipt(verifier, migrationSnapshotRoot)
+
+			// Stored snapshots must enforce the same checks without reading the intent log.
+			origin := signer.attest(map[uint][]byte{0: targetPCR0}, time.Now(),
+				originReceiptPayload(t, migrationSnapshotRoot, snapshot))
+			body, err := snapshot.marshalObject(testCfg, origin.docB64)
+			require.NoError(t, err)
+			_, snapshotErr := parseSnapshotObject(testCfg, verifier, body)
+			if tc.wantErr == "" {
+				require.NoError(t, receiptErr)
+				require.NoError(t, snapshotErr)
+			} else {
+				require.ErrorContains(t, receiptErr, tc.wantErr)
+				require.ErrorContains(t, snapshotErr, tc.wantErr)
+			}
+		})
+	}
 }
 
 // Genesis publishes its whole state in one create-only write and touches SSM
@@ -670,7 +737,7 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 	valid := func() adoption {
 		return adoption{
 			predecessor: prevHex, eif: prevHex,
-			pcrs:    map[uint][]byte{0: prev, migrationPCRIndex: pcrExtendFromZero(current)},
+			pcrs:    map[uint][]byte{0: prev},
 			intents: finalised(prev, currentHex),
 			owner:   currentHex, bucket: stateOriginTestMigrationIntentBucket(),
 		}
@@ -785,15 +852,6 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 			msg:    "handoff snapshot bucket does not match configured snapshot bucket",
 		},
 		{
-			// The predecessor's log ignores a handoff whose PCR31 does not
-			// commit to its target, so no handoff is found.
-			name: "rejects a transition receipt with the wrong PCR31",
-			modify: func(a *adoption) {
-				a.pcrs[migrationPCRIndex] = pcrExtendFromZero(other)
-			},
-			msg: "holds no handoff",
-		},
-		{
 			name:   "refuses when no intent was ever recorded",
 			modify: func(a *adoption) { a.intents = nil },
 			msg:    "holds no handoff",
@@ -849,7 +907,7 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 			name: "ignores another predecessor's handoff",
 			modify: func(a *adoption) {
 				a.predecessor = otherHex
-				a.pcrs = map[uint][]byte{0: other, migrationPCRIndex: pcrExtendFromZero(current)}
+				a.pcrs = map[uint][]byte{0: other}
 				a.intents = finalised(other, currentHex)
 			},
 			msg: "holds no handoff",
@@ -1325,10 +1383,8 @@ func seedHandoff(
 		t, s3f, signer, sourcePCR0, migrationIntentRequested, snapshot.ownerPCR0,
 		1, finalisedAt.Add(-time.Minute),
 	)
-	seedMigrationFinalisedIntent(t, s3f, signer, map[uint][]byte{
-		0:                 sourcePCR0,
-		migrationPCRIndex: pcrExtendFromZero(mustDecodeHexString(snapshot.ownerPCR0)),
-	}, snapshot.ownerPCR0, snapshot, 2, finalisedAt)
+	seedMigrationFinalisedIntent(t, s3f, signer, map[uint][]byte{0: sourcePCR0},
+		snapshot.ownerPCR0, snapshot, 2, finalisedAt)
 }
 
 var (
@@ -1391,7 +1447,7 @@ func testGenerationSnapshot(owner, predecessor []byte, keyID string) Snapshot {
 }
 
 // receipts signs root as the owner and, for a migrated snapshot, as its
-// predecessor with PCR31 committed to the owner.
+// predecessor.
 func (f *snapshotTestFixture) receipts(
 	t *testing.T, snapshot Snapshot, root []byte,
 ) (transition, origin string) {
@@ -1402,8 +1458,7 @@ func (f *snapshotTestFixture) receipts(
 	origin = f.signer.attest(map[uint][]byte{0: owner}, time.Now(), payload).docB64
 	if snapshot.predecessorPCR0 != "" {
 		transition = f.signer.attest(map[uint][]byte{
-			0:                 mustDecodeHex(t, snapshot.predecessorPCR0),
-			migrationPCRIndex: pcrExtendFromZero(owner),
+			0: mustDecodeHex(t, snapshot.predecessorPCR0),
 		}, time.Now(), transitionReceiptPayload(t, snapshot, root)).docB64
 	}
 	return transition, origin
@@ -1688,22 +1743,10 @@ func TestSnapshotRejectsInvalidVersions(t *testing.T) {
 			},
 		},
 		{
-			name: "transition receipt with the wrong PCR31", snapshot: migrated,
-			mutate: func(t *testing.T, fx *snapshotTestFixture, obj *snapshotObjectV1) {
-				obj.TransitionAttestation = fx.signer.attest(map[uint][]byte{
-					0:                 snapshotTestPredecessor,
-					migrationPCRIndex: pcrExtendFromZero(otherPCR0),
-				}, time.Now(), transitionReceiptPayload(
-					t, migrated, snapshotRootOf(obj.Snapshot),
-				)).docB64
-			},
-		},
-		{
 			name: "transition receipt from another predecessor", snapshot: migrated,
 			mutate: func(t *testing.T, fx *snapshotTestFixture, obj *snapshotObjectV1) {
 				obj.TransitionAttestation = fx.signer.attest(map[uint][]byte{
-					0:                 otherPCR0,
-					migrationPCRIndex: pcrExtendFromZero(snapshotTestOwner),
+					0: otherPCR0,
 				}, time.Now(), transitionReceiptPayload(
 					t, migrated, snapshotRootOf(obj.Snapshot),
 				)).docB64
@@ -1713,8 +1756,7 @@ func TestSnapshotRejectsInvalidVersions(t *testing.T) {
 			name: "transition receipt that is not a finalised intent", snapshot: migrated,
 			mutate: func(t *testing.T, fx *snapshotTestFixture, obj *snapshotObjectV1) {
 				obj.TransitionAttestation = fx.signer.attest(map[uint][]byte{
-					0:                 snapshotTestPredecessor,
-					migrationPCRIndex: pcrExtendFromZero(snapshotTestOwner),
+					0: snapshotTestPredecessor,
 				}, time.Now(), originReceiptPayload(
 					t, snapshotRootOf(obj.Snapshot), migrated,
 				)).docB64

@@ -59,7 +59,7 @@
                 };
                 modRoot = "runtime";
                 subPackages = [ "cmd/runtime" ];
-                vendorHash = "sha256-lfn3QQF3X+S8uZs7e2qEm3pz5lmcSsVVc0iCR1/9IAw=";
+                vendorHash = "sha256-w8wSY81TgkerXKiFhJ/kX8DkwXBSsBzBzQ+sSJDWJN4=";
                 env.CGO_ENABLED = "0";
                 buildFlags = [
                   "-trimpath"
@@ -86,7 +86,7 @@
                   version = "0.1.0";
                   src = ./.;
                   subPackages = [ "cmd/enclave" ];
-                  vendorHash = "sha256-kaRn8fuWj4pTeMqpyjkukX86S0+G3HBZbmIPPCjOB2U=";
+                  vendorHash = "sha256-v+xAFRxHyCazVxH/scLtAfnBHMFa2G7u7npXhscIdMU=";
                   env.GOWORK = "off";
                   buildFlags = [
                     "-trimpath"

@@ -6,7 +6,9 @@
     aws-nitro-util.url = "github:monzo/aws-nitro-util";
     # The tag the e2e-upgrade check hands off from, bumped on each new tag: HEAD
     # must adopt from the tag before it, not from older ones.
-    previous-release.url = "github:ArkLabsHQ/enclave/v0.1.0";
+    previous-release.url = "github:ArkLabsHQ/enclave/v0.2.0";
+    # The tag pins the tag before it for its own check; keep that out of the lock.
+    previous-release.inputs.previous-release.follows = "";
   };
 
   outputs =

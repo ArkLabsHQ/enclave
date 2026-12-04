@@ -141,19 +141,20 @@
     "previous-release": {
       "inputs": {
         "aws-nitro-util": "aws-nitro-util_2",
-        "nixpkgs": "nixpkgs_4"
+        "nixpkgs": "nixpkgs_4",
+        "previous-release": []
       },
       "locked": {
-        "lastModified": 1794831467,
-        "narHash": "sha256-fYPL+xFGXazipUU31GEzPCcvMgz9UQ9dys97z3rpjl0=",
+        "lastModified": 1796116860,
+        "narHash": "sha256-lGcMTdvEzoaDQiOUyiz2gA181Y7zVecSsh0TBAnxyd8=",
         "owner": "ArkLabsHQ",
         "repo": "enclave",
-        "rev": "04c2caa9a9a01693f8210ef63f3146c8a8b8e62e",
+        "rev": "8762313f7bf695a84cacf7990f4985b26b28563e",
         "type": "github"
       },
       "original": {
         "owner": "ArkLabsHQ",
-        "ref": "v0.1.0",
+        "ref": "v0.2.0",
         "repo": "enclave",
         "type": "github"
       }

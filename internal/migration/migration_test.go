@@ -202,7 +202,6 @@ func TestVerifyIntentObject(t *testing.T) {
 		pcrs := map[uint][]byte{0: mustDecodeHex(t, source)}
 		if snapshot != nil {
 			userData.FinalisedSnapshotRoot = SnapshotRoot(snapshot)
-			pcrs[TargetPCRIndex] = TargetCommitment(mustDecodeHex(t, target))
 		}
 		payload, err := EncodeUserData(userData)
 		require.NoError(t, err)
@@ -318,14 +317,6 @@ func TestVerifyIntentObject(t *testing.T) {
 				object.FinalisedSnapshot = testSnapshot(t, target, other, "key-1")
 			},
 			err: "snapshot names predecessor",
-		},
-		{
-			name:    "a handoff without the target commitment",
-			handoff: true,
-			forge: func(_ *testing.T, _ *ObjectV1, attestation *Attestation) {
-				delete(attestation.PCRs, TargetPCRIndex)
-			},
-			err: "PCR31 does not commit to the target",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

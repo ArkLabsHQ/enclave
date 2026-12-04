@@ -277,15 +277,6 @@ func TestWalkHandoffs(t *testing.T) {
 			},
 			err: "attested user_data does not match the intent",
 		},
-		{
-			name: "handoff without the PCR31 commitment",
-			record: func(t *testing.T) migration.Record {
-				forged := onwardHandoff
-				forged.noPCR31 = true
-				return forged.record(t)
-			},
-			err: "PCR31 does not commit to the target",
-		},
 	} {
 		t.Run("ignores a record "+tc.name, func(t *testing.T) {
 			generation := successorLog(t, tc.record(t))
@@ -298,7 +289,7 @@ func TestWalkHandoffs(t *testing.T) {
 }
 
 // migrationTestIntent describes a record the way the runtime writes one, by
-// default published when attested; attestedBy, bucket and noPCR31 forge it.
+// default published when attested; attestedBy and bucket forge it.
 type migrationTestIntent struct {
 	source, target, action string
 	sequence               uint64
@@ -307,7 +298,6 @@ type migrationTestIntent struct {
 	snapshot               []byte
 	attestedBy             string
 	bucket                 string
-	noPCR31                bool
 }
 
 func (i migrationTestIntent) record(t *testing.T) migration.Record {
@@ -322,9 +312,6 @@ func (i migrationTestIntent) record(t *testing.T) migration.Record {
 	pcrs := map[uint][]byte{0: mustDecodeHex(t, cmp.Or(i.attestedBy, i.source))}
 	if i.snapshot != nil {
 		userData.FinalisedSnapshotRoot = migration.SnapshotRoot(i.snapshot)
-		if !i.noPCR31 {
-			pcrs[migration.TargetPCRIndex] = migration.TargetCommitment(mustDecodeHex(t, i.target))
-		}
 	}
 	payload, err := migration.EncodeUserData(userData)
 	require.NoError(t, err)

@@ -1,6 +1,6 @@
 # default.nix prepends PCR0s, AWS_NODE_IP, and MIGRATION_COOLDOWN_SECONDS.
 # default.nix also prepends helpers.py.
-# The NixOS test driver injects aws, blue, blue_peer, green, and green_peer.
+# The NixOS test driver injects aws, blue, blue_peer, green, green_peer, and orange.
 
 import base64
 import time
@@ -1026,6 +1026,26 @@ for node in BLUES:
     assert env_value(node, "E2E_SECOND_KEY") == blue_second_secret
     assert env_value(node, "E2E_THIRD_KEY") == BLUE_THIRD_SECRET
 
+with subtest("blue hands off again, to orange, without a restart"):
+    # The abort names green only, so it can stay while orange answers.
+    cloud(f"ssm put-parameter --name {ABORT_PARAM} --type String --value {GREEN_PCR0}")
+    orange.start()
+    for node in BLUES:
+        node.wait_until_succeeds(
+            "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+            f"| jq -e --arg t '{ORANGE_PCR0}' "
+            "'.migration.state == \"finalised\" and .migration.target_pcr0 == $t'",
+            timeout=900,
+        )
+    wait_enclave_healthy(orange)
+    assert secret_value(orange) == blue_secret
+    blue_handoffs = finalised_handoffs(BLUE_PCR0)
+    targets = [record["target_pcr0"] for _, record in blue_handoffs]
+    assert targets == [GREEN_PCR0, ORANGE_PCR0], targets
+    orange.shutdown()
+    # The handoff to orange minted its migration key.
+    kms_keys_before = kms_key_count()
+
 # Blue reboots onto its own untouched key long after handing off to green. This
 # is what makes rollback machinery unnecessary: a failed successor is survived by
 # leaving the predecessor running, and the predecessor is always restartable.
@@ -1061,7 +1081,7 @@ for node in (*BLUES, *GREENS):
     assert served_leaf(node, "-noout -pubkey") == tls_public_key
 assert snapshot_versions(BLUE_PCR0) == blue_snapshot
 assert snapshot_versions(GREEN_PCR0) == green_snapshot
-assert finalised_handoffs(BLUE_PCR0) == green_handoffs
+assert finalised_handoffs(BLUE_PCR0) == blue_handoffs
 
 # Object Lock protects versions, not the key. Stack garbage and blue's genuine
 # state on top of green's, then try to delete it. The emulator refuses a plain

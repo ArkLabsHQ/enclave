@@ -204,8 +204,8 @@ The derived [state bucket](#aws-requirements) holds two kinds of locked record:
 Snapshots use canonical CBOR wrapped in JSON with receipts. The owner's
 state-origin receipt authenticates the snapshot root and lineage. A migrated
 snapshot also carries the predecessor's transition receipt, binding its PCR0
-and PCR31 commitment to the successor. See [snapshot.go](runtime/snapshot.go)
-for the schemas and receipt format.
+to the snapshot root, which names the successor. See
+[snapshot.go](runtime/snapshot.go) for the schemas and receipt format.
 
 **Discovery** lists object versions because newer versions and delete markers
 can hide a locked version. It selects the earliest version whose encoding,
@@ -600,8 +600,8 @@ Constraints:
   reserved for current and future internal keys. Bare `StorageDEK` is allowed.
 - `env_var` must be a valid environment identifier, unique across static and
   inherited secrets, and must not use a runtime-reserved child variable.
-- Order is significant. Secret *i* is committed to PCR(16+i). PCR31 is reserved
-  for migration, so at most 15 secrets are supported.
+- Order is significant. Secret *i* is committed to PCR(16+i). PCR31 is reserved,
+  so at most 15 secrets are supported.
 - Changing the array changes the measurement, and therefore PCR0.
 
 ### Inherited secrets
@@ -1162,10 +1162,10 @@ answer wins. Predecessor replicas share the challenge and intent chain.
    blocked until an abort names one of them. Tied records that are all aborts
    resolve as `aborted`, even when they name different targets; another abort
    is unnecessary and is ignored.
-4. After the cooldown, the predecessor commits the target into PCR31, creates
-   the successor's KMS key, and encrypts the seed and TLS key under it. Nothing
-   has left the enclave yet. It then re-checks the intent and its migration
-   lease, and records one `finalised` intent carrying the successor's snapshot.
+4. After the cooldown, the predecessor creates the successor's KMS key and
+   encrypts the seed and TLS key under it. Nothing has left the enclave yet. It
+   then re-checks the intent and its migration lease, and records one
+   `finalised` intent carrying the successor's snapshot.
    Its attestation is the transition receipt. That record is the handoff: the
    commit, the release of the ciphertexts and the audit trail are the same
    locked write.
@@ -1195,8 +1195,8 @@ the locked record shows that the handoff was released.
 
 Both the handoff and an abort re-check the migration lease just before writing.
 If they still land on the same sequence, the abort wins whichever was written
-first. To migrate to a different target afterwards, restart the predecessor:
-its PCR31 remains committed to the earlier target for that boot.
+first. A different target can then be requested without restarting the
+predecessor.
 
 **Retiring keys.** Keep a generation's key if you may need to boot it again.
 Otherwise, schedule deletion out of band and check the successor's signed
@@ -1396,9 +1396,9 @@ replayed in transit. It checks:
 - each record, with the check the runtime itself applies (`internal/migration`):
   the COSE signature and AWS Nitro chain at the attestation's own time, the PCR0
   of the generation that wrote it, `user_data` equal to the record's fields, and
-  for a handoff the snapshot root it attests, the snapshot's owner and
-  predecessor, and PCR31 committed to the target. A record that fails is
-  reported and ignored, as the runtime ignores it;
+  for a handoff the snapshot root it attests and the snapshot's owner and
+  predecessor. A record that fails is reported and ignored, as the runtime
+  ignores it;
 - each handoff: at least `--min-cooldown` (default `24h`) between the request's
   publication and the handoff's attestation, the runtime's own rule;
 - the chain: the enclave at `--expected-pcr0` is reached from genesis.
@@ -1429,7 +1429,7 @@ nix flake check
 | Check | Purpose |
 |---|---|
 | `eif-build` | Builds predecessor and successor EIFs, validates PCR0 shape, and proves the measurements differ. |
-| `e2e` | x86-only runtime lifecycle across five NixOS nodes: AWS setup, concurrent genesis and handoffs, clock recovery, attestation, ACME, secret derivation and replacement, replica joins, and restart recovery. |
+| `e2e` | x86-only runtime lifecycle across six NixOS nodes: AWS setup, concurrent genesis and handoffs, clock recovery, attestation, ACME, secret derivation and replacement, replica joins, and restart recovery. |
 
 Unit tests are not flake checks. Run them with `make test`, or
 `nix develop --command make test` as CI does. `make lint` and `make fmt` are also
@@ -1481,14 +1481,15 @@ nix flake check --print-build-logs 2>&1 |
 
 ### E2E boundaries
 
-The test uses five NixOS nodes: `aws` runs the AWS emulator, KMS Recipient proxy,
-IMDS, ACME fixtures and OTLP receiver; `blue`, `blue_peer`, `green` and
-`green_peer` run measured EIFs under QEMU. It covers:
+The test uses six NixOS nodes: `aws` runs the AWS emulator, KMS Recipient proxy,
+IMDS, ACME fixtures and OTLP receiver; `blue`, `blue_peer`, `green`,
+`green_peer` and `orange` run measured EIFs under QEMU. It covers:
 
 - Concurrent genesis and successor adoption, with one locked snapshot per PCR0.
 - Static/inherited secret replacement under unchanged environment variable names,
   missing inherited values, derivation continuity and TLS certificate reuse.
 - The handoff as one locked intent record, adopted unchanged by the successor.
+- A second handoff, to `orange`, after an abort and without restarting the predecessor.
 - Restart and replica joins after invalid newer snapshot versions are added.
 - Predecessor key deletion scheduling and cancellation, with successor recovery.
 

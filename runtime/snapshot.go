@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,24 +88,11 @@ func (s Snapshot) verifyOriginReceipt(nsm NSM, receipt string, root []byte) erro
 	)
 }
 
-// PCR31 must commit to the owner even if predecessor and owner are equal;
-// otherwise an attestation with no handoff commitment could pass.
-func transitionPCRs(predecessorPCR0 string, owner []byte) map[uint]string {
-	return map[uint]string{
-		0:                 predecessorPCR0,
-		migrationPCRIndex: hex.EncodeToString(migration.TargetCommitment(owner)),
-	}
-}
-
-// verifyStateReceipt checks a transition receipt: the attestation of the
-// predecessor's finalised intent, with the expected PCRs and snapshot root.
-func verifyStateReceipt(
-	nsm NSM,
-	receiptB64 string,
-	expectedSnapshotRoot []byte,
-	expectedPCRs map[uint]string,
-) error {
-	result, err := nsm.VerifyAttestationDocument(receiptB64, expectedPCRs)
+// verifyTransitionReceipt binds the predecessor's finalised intent to this snapshot.
+func (s Snapshot) verifyTransitionReceipt(nsm NSM, root []byte) error {
+	result, err := nsm.VerifyAttestationDocument(
+		s.transitionReceipt, map[uint]string{0: s.predecessorPCR0},
+	)
 	if err != nil {
 		return err
 	}
@@ -114,7 +100,16 @@ func verifyStateReceipt(
 	if err := cbor.Unmarshal(result.Document.UserData, &intent); err != nil {
 		return fmt.Errorf("decode attested migration intent: %w", err)
 	}
-	if !bytes.Equal(intent.FinalisedSnapshotRoot, expectedSnapshotRoot) {
+	switch {
+	case intent.Schema != migrationIntentSchemaV1:
+		return fmt.Errorf("unexpected transition receipt schema %q", intent.Schema)
+	case intent.Action != migrationIntentFinalised:
+		return errors.New("attested migration intent is not finalised")
+	case intent.TargetPCR0 != s.ownerPCR0:
+		return errors.New("attested migration intent targets another PCR0")
+	case intent.BucketName != s.migrationIntentBucketName:
+		return errors.New("attested migration intent names another bucket")
+	case !bytes.Equal(intent.FinalisedSnapshotRoot, root):
 		return errors.New("attested migration intent finalises another snapshot")
 	}
 	return nil
@@ -268,14 +263,7 @@ func parseSnapshotObject(cfg *Config, nsm NSM, body []byte) (Snapshot, error) {
 		}
 		return snapshot, nil
 	}
-	_, owner, err := normalizePCR0(snapshot.ownerPCR0)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if err := verifyStateReceipt(
-		nsm, snapshot.transitionReceipt, root,
-		transitionPCRs(snapshot.predecessorPCR0, owner),
-	); err != nil {
+	if err := snapshot.verifyTransitionReceipt(nsm, root); err != nil {
 		return Snapshot{}, fmt.Errorf("invalid transition receipt: %w", err)
 	}
 	return snapshot, nil

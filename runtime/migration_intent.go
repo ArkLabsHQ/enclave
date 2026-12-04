@@ -124,7 +124,6 @@ func (l *migrationIntentLog) Request(
 	if err != nil {
 		return nil, fmt.Errorf("target PCR0: %w", err)
 	}
-	// A self-targeted handoff would satisfy the PCR31 check trivially.
 	if strings.EqualFold(targetPCR0, sourcePCR0) {
 		return nil, errMigrationIntentSelfTarget
 	}

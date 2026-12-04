@@ -26,10 +26,6 @@ const (
 
 	// SnapshotRootDomainV1 separates snapshot roots from other SHA-256 uses.
 	SnapshotRootDomainV1 = "enclave.snapshot_root.v1\x00"
-
-	// TargetPCRIndex holds the target a source commits to before it attests a
-	// finalised handoff.
-	TargetPCRIndex = 31
 )
 
 // UserDataV1 is what an intent's attestation commits to.
@@ -237,13 +233,6 @@ func SnapshotRoot(snapshot []byte) []byte {
 	return h.Sum(nil)
 }
 
-// TargetCommitment is the TargetPCRIndex value once the target is committed:
-// the PCR extended once, from zero, with the target's raw PCR0.
-func TargetCommitment(targetPCR0 []byte) []byte {
-	h := sha512.Sum384(append(make([]byte, sha512.Size384), targetPCR0...))
-	return h[:]
-}
-
 // VerifyIntentObject checks that object is an intent the enclave measured as
 // sourcePCR0 attested for bucket. It returns what resolution reads from the
 // intent and when it was attested.
@@ -309,11 +298,6 @@ func VerifyIntentObject(
 		if snapshot.PredecessorPCR0 != sourcePCR0 {
 			return Intent{}, time.Time{}, fmt.Errorf("snapshot names predecessor %s",
 				snapshot.PredecessorPCR0)
-		}
-		// The source commits the target before it attests the handoff.
-		if !bytes.Equal(attestation.PCRs[TargetPCRIndex], TargetCommitment(target)) {
-			return Intent{}, time.Time{}, fmt.Errorf("PCR%d does not commit to the target",
-				TargetPCRIndex)
 		}
 		intent.SnapshotRoot = SnapshotRoot(object.FinalisedSnapshot)
 		userData.FinalisedSnapshotRoot = intent.SnapshotRoot

@@ -300,7 +300,6 @@ func TestMigrationIntentAppendRequiresItsPersistedVersion(t *testing.T) {
 func TestMigrationIntentRejectsSelfTarget(t *testing.T) {
 	fx := newMigrationIntentFixture(t)
 
-	// A self-targeted handoff would satisfy the PCR31 check trivially.
 	_, err := fx.log.Request(context.Background(), fx.source, strings.ToUpper(fx.source))
 
 	require.ErrorIs(t, err, errMigrationIntentSelfTarget)
@@ -999,8 +998,6 @@ func TestMigrationIntentFinalisedReplayCannotAuthoriseNewRequest(t *testing.T) {
 			requested, err := fx.log.Request(ctx, fx.source, target)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), requested.Sequence)
-			// As handOffToSuccessor does, PCR31 commits to the target first.
-			require.NoError(t, fx.nsm.CommitPCR(migrationPCRIndex, mustDecodeHex(t, target)))
 			finalised, err := fx.log.Finalise(
 				ctx, fx.source, target, requested.Sequence, fx.handoff(t, target, "key-a"),
 			)
@@ -1307,8 +1304,6 @@ func TestMigrationIntentFinalise(t *testing.T) {
 		requested, err := fx.log.Request(ctx, fx.source, targetA)
 		require.NoError(t, err)
 		snapshot := fx.handoff(t, targetA, "key-a")
-		// As handOffToSuccessor does, PCR31 commits to the target first.
-		require.NoError(t, fx.nsm.CommitPCR(migrationPCRIndex, mustDecodeHex(t, targetA)))
 
 		finalised, err := fx.log.Finalise(ctx, fx.source, targetA, requested.Sequence, snapshot)
 
@@ -1344,8 +1339,6 @@ func TestMigrationIntentFinalise(t *testing.T) {
 		require.NoError(t, err)
 		snapshot := fx.handoff(t, targetA, "key-b")
 		peerSnapshot := fx.handoff(t, targetA, "key-a")
-		// As handOffToSuccessor does, PCR31 commits to the target first.
-		require.NoError(t, fx.nsm.CommitPCR(migrationPCRIndex, mustDecodeHex(t, targetA)))
 		peerLog := *fx.log
 		var peer *migrationIntent
 		fx.log.s3 = migrationIntentBeforePutS3{
@@ -1865,10 +1858,9 @@ func (f *migrationIntentFixture) finalisedObject(
 		Sequence:   sequence,
 		Action:     migrationIntentFinalised,
 		TargetPCR0: targetPCR0,
-		Attestation: f.signer.attest(map[uint][]byte{
-			0:                 f.pcr0,
-			migrationPCRIndex: pcrExtendFromZero(mustDecodeHex(t, targetPCR0)),
-		}, time.Now(), payload).docB64,
+		Attestation: f.signer.attest(
+			map[uint][]byte{0: f.pcr0}, time.Now(), payload,
+		).docB64,
 		FinalisedSnapshot: raw,
 	}
 	if mutate != nil {

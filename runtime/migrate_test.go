@@ -227,10 +227,7 @@ func TestHandOffToSuccessor(t *testing.T) {
 	ctx := context.Background()
 	setup := func(t *testing.T, opts ...func(*startMigrationFixture)) *startMigrationFixture {
 		t.Helper()
-		session := newFakeNSM(t).withPCRs(map[uint][]byte{
-			0:                 oldPCR0,
-			migrationPCRIndex: make([]byte, 48),
-		}).session
+		session := newFakeNSM(t).withPCRs(map[uint][]byte{0: oldPCR0}).session
 		nsm := &nsmW{nsm: session.nsm}
 		ssmf := &fakeSSM{params: map[string]string{}}
 		ssm := NewSSM(ssmf)
@@ -295,7 +292,7 @@ func TestHandOffToSuccessor(t *testing.T) {
 		require.Empty(t, fx.s3f.objects[snapshotObjectKey(newPCR0)])
 	}
 
-	t.Run("happy path commits raw PCR0 and predecessor validates", func(t *testing.T) {
+	t.Run("records a locked handoff that the target adopts", func(t *testing.T) {
 		fx := setup(t)
 		request(t, fx, newPCR0)
 		// Scope the assertions below to finalise alone; initiation has its own
@@ -308,11 +305,6 @@ func TestHandOffToSuccessor(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, fx.ssmf.calls, "finalise reads nothing from SSM")
 		require.Equal(t, before, fx.ssmf.params, "finalise writes nothing to SSM")
-
-		extend := requireExtendPCR(t, fx.session, migrationPCRIndex)
-		require.Equal(t, newPCR0Bytes, extend.Data)
-		require.Equal(t, pcrExtendFromZero(newPCR0Bytes), fx.session.pcrs[migrationPCRIndex])
-		require.True(t, fx.session.locks[migrationPCRIndex])
 
 		status, err := fx.m.MigrationStatus(ctx)
 		require.NoError(t, err)
@@ -455,17 +447,6 @@ func TestHandOffToSuccessor(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Equal(t, migrationKeyID, handoff(t, fx).kmsKeyID)
-	})
-
-	t.Run("fails when PCR31 already committed to another target", func(t *testing.T) {
-		fx := setup(t)
-		fx.session.pcrs[migrationPCRIndex] = pcrExtendFromZero(bytes.Repeat([]byte{0xee}, 48))
-		request(t, fx, newPCR0)
-
-		err := fx.m.handOffToSuccessor(ctx, leaseHeld)
-
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "failed to commit new PCR0")
 	})
 
 	t.Run("fails when migration KMS creation fails", func(t *testing.T) {
@@ -1047,10 +1028,7 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 	ctx := context.Background()
 	setup := func(t *testing.T) (*migrator, *fakeSSM, *fakeNSMSession) {
 		t.Helper()
-		session := newFakeNSM(t).withPCRs(map[uint][]byte{
-			0:                 oldPCR0,
-			migrationPCRIndex: make([]byte, 48),
-		}).session
+		session := newFakeNSM(t).withPCRs(map[uint][]byte{0: oldPCR0}).session
 		nsm := &nsmW{nsm: session.nsm}
 		ssmf := &fakeSSM{params: map[string]string{}}
 		m, err := newMigrator(
@@ -1510,9 +1488,6 @@ type startMigrationFixture struct {
 
 func requireNoMigrationSideEffects(t *testing.T, fx *startMigrationFixture) {
 	t.Helper()
-	require.Equal(t, make([]byte, 48), fx.session.pcrs[migrationPCRIndex])
-	require.False(t, fx.session.locks[migrationPCRIndex])
-
 	fx.kmsf.mu.Lock()
 	require.Empty(t, fx.kmsf.keys)
 	require.Empty(t, fx.kmsf.blobs)

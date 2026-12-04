@@ -104,6 +104,12 @@ func SetupHttpServers(
 	http.DefaultTransport.(*http.Transport).MaxIdleConns = 500
 
 	revProxy := httputil.NewSingleHostReverseProxy(cfg.AppWebSrv)
+	direct := revProxy.Director
+	revProxy.Director = func(r *http.Request) {
+		direct(r)
+		// Only the TLS listener proxies, so a client-sent value is replaced.
+		r.Header.Set("X-Forwarded-Proto", "https")
+	}
 	revProxy.BufferPool = nitriding.NewBufPool()
 	revProxy.Transport = upstreamTransport(cfg.UpstreamProtocol)
 	if cfg.ExportTraces {

@@ -1429,7 +1429,7 @@ nix flake check
 | Check | Purpose |
 |---|---|
 | `eif-build` | Builds predecessor and successor EIFs, validates PCR0 shape, and proves the measurements differ. |
-| `e2e` | x86-only runtime lifecycle across five NixOS nodes: AWS setup, concurrent genesis and handoffs, clock recovery, attestation, ACME, secret derivation and replacement, replica joins, and restart recovery. |
+| `e2e` | x86-only runtime lifecycle across six NixOS nodes: AWS setup, concurrent genesis and handoffs, clock recovery, attestation, ACME, secret derivation and replacement, replica joins, and restart recovery. |
 
 Unit tests are not flake checks. Run them with `make test`, or
 `nix develop --command make test` as CI does. `make lint` and `make fmt` are also
@@ -1481,14 +1481,15 @@ nix flake check --print-build-logs 2>&1 |
 
 ### E2E boundaries
 
-The test uses five NixOS nodes: `aws` runs the AWS emulator, KMS Recipient proxy,
-IMDS, ACME fixtures and OTLP receiver; `blue`, `blue_peer`, `green` and
-`green_peer` run measured EIFs under QEMU. It covers:
+The test uses six NixOS nodes: `aws` runs the AWS emulator, KMS Recipient proxy,
+IMDS, ACME fixtures and OTLP receiver; `blue`, `blue_peer`, `green`,
+`green_peer` and `orange` run measured EIFs under QEMU. It covers:
 
 - Concurrent genesis and successor adoption, with one locked snapshot per PCR0.
 - Static/inherited secret replacement under unchanged environment variable names,
   missing inherited values, derivation continuity and TLS certificate reuse.
 - The handoff as one locked intent record, adopted unchanged by the successor.
+- A second handoff, to `orange`, after an abort and without restarting the predecessor.
 - Restart and replica joins after invalid newer snapshot versions are added.
 - Predecessor key deletion scheduling and cancellation, with successor recovery.
 

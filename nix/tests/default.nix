@@ -216,7 +216,7 @@ let
     env_var = "E2E_THIRD_KEY";
   };
 
-  # The fixed five-node topology makes the AWS node's test-VLAN address stable.
+  # The fixed six-node topology makes the AWS node's test-VLAN address stable.
   # Using it directly avoids depending on gvproxy forwarding /etc/hosts entries.
   commonEifEnv = {
     ENCLAVE_DEV = "true";
@@ -312,6 +312,10 @@ let
   };
   greenEif = mkTestEif self (greenEnv bluePCR0);
   greenPCR0 = eifPCR0 greenEif;
+
+  # A second successor of blue, so one blue boot can hand off twice.
+  orangeEif = mkTestEif self (greenEnv bluePCR0 // { E2E_TEST_SALT = "orange"; });
+  orangePCR0 = eifPCR0 orangeEif;
 
   # Blue as previous-release builds it, with that tag's runtime, and the
   # green that must adopt from it.
@@ -614,6 +618,7 @@ in
         blue_peer = mkEnclaveNode blueEif;
         green = mkEnclaveNode greenEif;
         green_peer = mkEnclaveNode greenEif;
+        orange = mkEnclaveNode orangeEif;
       };
       # e2e.py verifies response signatures with Ed25519.
       extraPythonPackages = p: [ p.cryptography ];
@@ -621,6 +626,7 @@ in
         ''
           BLUE_PCR0 = ${builtins.toJSON bluePCR0}
           GREEN_PCR0 = ${builtins.toJSON greenPCR0}
+          ORANGE_PCR0 = ${builtins.toJSON orangePCR0}
           AWS_NODE_IP = ${builtins.toJSON awsNodeIP}
           MIGRATION_COOLDOWN_SECONDS = ${toString migrationCooldownSeconds}
         ''

@@ -29,6 +29,9 @@
         "aarch64-darwin"
       ];
 
+      # Release version, eif-selftest fails a v* tag that does not match.
+      version = "0.2.2";
+
       forSystems =
         systems: f:
         nixpkgs.lib.genAttrs systems (
@@ -47,7 +50,8 @@
             {
               runtime = pkgs.buildGoModule (finalAttrs: {
                 pname = "runtime";
-                version = "0.1.0";
+                inherit version;
+
                 # Only these directories, so unrelated edits do not rebuild the runtime.
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
@@ -83,7 +87,8 @@
               {
                 cli = pkgs.buildGoModule (finalAttrs: {
                   pname = "enclave-cli";
-                  version = "0.1.0";
+                  inherit version;
+
                   src = ./.;
                   subPackages = [ "cmd/enclave" ];
                   vendorHash = "sha256-v+xAFRxHyCazVxH/scLtAfnBHMFa2G7u7npXhscIdMU=";

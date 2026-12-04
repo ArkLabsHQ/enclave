@@ -590,8 +590,7 @@ with subtest("an aborted candidate stops answering until the abort is deleted"):
             "| grep -F 'migration aborted, not answering the challenge'",
             timeout=180,
         )
-    # A blue may request and abort once more from the answer the greens had
-    # already published. After that it has nothing to adopt: six polls add no record.
+    # A blue skips an aborted candidate's answer: six polls add no record.
     time.sleep(30)
     for node in BLUES:
         node.wait_until_succeeds(

@@ -530,6 +530,11 @@ func (m *migrator) verifyChallengeResponses(
 	if err != nil {
 		return "", err
 	}
+	abortParam := m.cfg.migrationResponseParam(m.pcr0, migrationAbortResponse)
+	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam)
+	if err != nil {
+		return "", fmt.Errorf("read migration abort: %w", err)
+	}
 
 	reject := func(response Param, err error) {
 		slog.Warn("ignoring successor attestation", "param", response.Name, "error", err)
@@ -562,6 +567,10 @@ func (m *migrator) verifyChallengeResponses(
 			continue
 		}
 		if strings.EqualFold(attested, m.pcr0) {
+			continue
+		}
+
+		if strings.EqualFold(attested, abortedPCR0) {
 			continue
 		}
 

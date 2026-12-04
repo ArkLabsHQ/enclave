@@ -935,6 +935,21 @@ func TestMayRecordMigrationTakesTheFirstValidAnswer(t *testing.T) {
 		require.Contains(t, candidates, status.TargetPCR0)
 		require.Equal(t, uint64(1), status.Sequence)
 	})
+
+	t.Run("an aborted candidate's answer records nothing", func(t *testing.T) {
+		m, fx, own, challenge := setup(t)
+		aborted := strings.Repeat("cd", 48)
+		answer(t, m, fx, own, aborted, challenge)
+		require.NoError(t, m.ssm.Set(
+			ctx, m.cfg.migrationResponseParam(own, migrationAbortResponse), aborted,
+		))
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		status, err := m.MigrationStatus(ctx)
+		require.NoError(t, err)
+		require.Equal(t, &MigrationStatus{State: migrationStateNone, SourcePCR0: own}, status)
+	})
 }
 
 func TestMayRecordMigrationTargetsTheAttestedPCR0(t *testing.T) {
@@ -1396,7 +1411,7 @@ func TestCandidateChecksChallengeBeforeAnswering(t *testing.T) {
 	// adopts returns the PCR0 the predecessor adopts from response to nonce.
 	adopts := func(t *testing.T, fx *migrationIntentFixture, response string, nonce []byte) string {
 		t.Helper()
-		issuer := &migrator{cfg: cfg, nsm: fx.nsm, pcr0: predecessor}
+		issuer := &migrator{cfg: cfg, nsm: fx.nsm, pcr0: predecessor, ssm: NewSSM(&fakeSSM{})}
 		target, err := issuer.verifyChallengeResponses(
 			ctx, &migrationChallenge{Nonce: nonce}, []Param{{Name: "response", Value: response}},
 		)

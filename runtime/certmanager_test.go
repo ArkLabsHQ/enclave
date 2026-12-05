@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -12,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"math/big"
 	"testing"
 	"time"
@@ -759,7 +761,13 @@ func TestCertManagerTickLogsNearExpiryWhenRenewalFails(t *testing.T) {
 
 	issuer.err = errors.New("renewal failed")
 
+	var buf bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+
 	err := m.tick(ctx)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "renewal failed")
+	require.Contains(t, buf.String(), "shared certificate is close to expiry and not renewing")
 }

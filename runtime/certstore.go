@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -45,6 +47,10 @@ type certStore struct {
 	bucket string
 	fqdn   string
 	prefix string
+
+	// staleMu guards staleETag, the ETag of an object get() could not decrypt.
+	staleMu   sync.Mutex
+	staleETag string
 }
 
 const (
@@ -138,8 +144,18 @@ func (c *certStore) get(ctx context.Context, key string) ([]byte, string, error)
 	}
 	plaintext, err := c.dek.Open(sealed, []byte(key))
 	if err != nil {
-		return nil, "", fmt.Errorf("open %q: %w", key, err)
+		slog.Warn(
+			"stored object cannot be decrypted with the current DEK, treating as absent",
+			"key", key, "error", err,
+		)
+		c.staleMu.Lock()
+		c.staleETag = aws.ToString(out.ETag)
+		c.staleMu.Unlock()
+		return nil, "", nil
 	}
+	c.staleMu.Lock()
+	c.staleETag = ""
+	c.staleMu.Unlock()
 	return plaintext, aws.ToString(out.ETag), nil
 }
 
@@ -159,8 +175,15 @@ func (c *certStore) putConditional(
 		Key:    aws.String(key),
 		Body:   bytes.NewReader(sealed),
 	}
+	c.staleMu.Lock()
+	staleETag := c.staleETag
+	c.staleMu.Unlock()
 	if expectedETag == "" {
-		in.IfNoneMatch = aws.String("*")
+		if staleETag != "" {
+			in.IfMatch = aws.String(staleETag)
+		} else {
+			in.IfNoneMatch = aws.String("*")
+		}
 	} else {
 		in.IfMatch = aws.String(expectedETag)
 	}
@@ -176,6 +199,9 @@ func (c *certStore) putConditional(
 		}
 		return "", fmt.Errorf("put %q: %w", key, err)
 	}
+	c.staleMu.Lock()
+	c.staleETag = ""
+	c.staleMu.Unlock()
 	return aws.ToString(out.ETag), nil
 }
 

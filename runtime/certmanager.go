@@ -150,9 +150,6 @@ func (m *certManager) tick(ctx context.Context) error {
 	}
 
 	renewed, err := m.renewUnderLease(ctx, bundle.etag)
-	if err != nil {
-		return err
-	}
 	if renewed != nil {
 		m.currentCert.Store(renewed)
 		servedCertNotAfter.Store(renewed.notAfter.Unix())
@@ -161,6 +158,9 @@ func (m *certManager) tick(ctx context.Context) error {
 	if left := time.Until(m.currentCert.Load().notAfter); left < certHardFloor {
 		slog.Error("shared certificate is close to expiry and not renewing",
 			"fqdn", m.fqdn, "expires_in", left.Truncate(time.Minute).String())
+	}
+	if err != nil {
+		return err
 	}
 	return nil
 }

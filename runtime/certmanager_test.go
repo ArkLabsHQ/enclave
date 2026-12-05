@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -12,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"math/big"
 	"testing"
 	"time"
@@ -748,4 +750,24 @@ func TestCertManagerTickSurvivesVanishedCert(t *testing.T) {
 
 	require.NoError(t, m.tick(ctx), "a vanished object must not fail the poll")
 	require.Same(t, served, m.currentCert.Load(), "the previous certificate stays in service")
+}
+
+func TestCertManagerTickLogsNearExpiryWhenRenewalFails(t *testing.T) {
+	setCertTestEnv(t)
+	s3f := newFakeS3()
+	issuer := &fakeIssuer{t: t, cn: "enclave.test", notAfter: time.Now().Add(48 * time.Hour)}
+	m, _ := newCertTestManager(t, s3f, issuer)
+	ctx := context.Background()
+
+	issuer.err = errors.New("renewal failed")
+
+	var buf bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+
+	err := m.tick(ctx)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "renewal failed")
+	require.Contains(t, buf.String(), "shared certificate is close to expiry and not renewing")
 }

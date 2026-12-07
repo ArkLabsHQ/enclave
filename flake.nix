@@ -30,7 +30,7 @@
       ];
 
       # Release version, eif-selftest fails a v* tag that does not match.
-      version = "0.2.2";
+      version = "0.3.0";
 
       forSystems =
         systems: f:

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -329,6 +330,9 @@ func (c *Config) Validate() error {
 	if c.AppPort == "" {
 		return fmt.Errorf("config is missing application process settings")
 	}
+	if err := c.checkAppPort(c.AppPort); err != nil {
+		return err
+	}
 	if c.LogShipInterval <= 0 || c.LogRetentionDays <= 0 {
 		return fmt.Errorf("config has invalid telemetry timing")
 	}
@@ -355,6 +359,48 @@ func (c *Config) validateTelemetryEnv() error {
 	}
 	if c.OtelEndpointEnv == c.OtelTokenEnv {
 		return fmt.Errorf("%s and %s must use different names", envOtelEndpointEnv, envOtelTokenEnv)
+	}
+	return nil
+}
+
+// appPortConflict names the runtime listener an application port collides with,
+// or "" when nothing owns it. The public proxy forwards decrypted client traffic
+// to this port, so a runtime-owned one answers with the runtime itself, or with
+// the host behind the IMDS forwarder.
+func (c Config) appPortConflict(port uint16) string {
+	switch port {
+	case c.ExtPort:
+		return "the public TLS listener"
+	case c.IntPort:
+		return "the internal API listener"
+	}
+	// A VSOCK ViproxyInAddr ("3:8002") owns no loopback port, so only an IP one counts.
+	host, imdsPort, err := net.SplitHostPort(c.ViproxyInAddr)
+	if err != nil {
+		return ""
+	}
+	if net.ParseIP(host) == nil {
+		return ""
+	}
+	if imdsPort == strconv.FormatUint(uint64(port), 10) {
+		return "the IMDS forwarder to the host"
+	}
+	return ""
+}
+
+// checkAppPort rejects a value the application cannot serve on. The SSM overlay
+// is host-written and unmeasured, so it is checked here and again in Validate.
+func (c Config) checkAppPort(value string) error {
+	invalid := fmt.Errorf("invalid application port %q", value)
+	port, err := strconv.ParseUint(value, 10, 16)
+	if err != nil {
+		return invalid
+	}
+	if port == 0 {
+		return invalid
+	}
+	if conflict := c.appPortConflict(uint16(port)); conflict != "" {
+		return fmt.Errorf("application port %s is %s", value, conflict)
 	}
 	return nil
 }
@@ -418,9 +464,8 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 
 		switch key {
 		case envAppPort:
-			port, err := strconv.ParseUint(p.Value, 10, 16)
-			if err != nil || port == 0 {
-				return fmt.Errorf("invalid application port %q", p.Value)
+			if err := c.checkAppPort(p.Value); err != nil {
+				return err
 			}
 			appWebSrv, err := url.Parse("http://127.0.0.1:" + p.Value)
 			if err != nil {

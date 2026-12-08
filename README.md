@@ -357,7 +357,7 @@ to 24 hours in both modes. Set `ENCLAVE_VERIFY_CLOCK_SOURCE` and
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ENCLAVE_APP_PORT` | `7074` | Port the application listens on. |
+| `ENCLAVE_APP_PORT` | `7074` | Port the application listens on. A port the runtime itself listens on is rejected, since the public proxy forwards to this port. |
 | `ENCLAVE_UPSTREAM` | `auto` | Runtime-to-application HTTP version. `h1` pins HTTP/1.1, `h2c` pins HTTP/2 cleartext and is required for gRPC, `auto` matches the inbound request. |
 | `ENCLAVE_FQDN` | `localhost` | Hostname for the TLS certificate. |
 | `ENCLAVE_VIPROXY_IN_ADDRS` | `127.0.0.1:80` | IMDS forwarder listen address. |
@@ -679,7 +679,7 @@ passes the final application port to the child as described in
 
 | Parameter under `/<namespace>/<app>/enclave/env/` | Purpose |
 |---|---|
-| `ENCLAVE_APP_PORT` | Application listen port and runtime proxy target port. |
+| `ENCLAVE_APP_PORT` | Application listen port and runtime proxy target port. An overlay naming a port the runtime owns is refused, so it cannot aim the public proxy at a runtime listener or at the host behind the IMDS forwarder. |
 | `ENCLAVE_FQDN` | Certificate hostname. |
 | `ENCLAVE_USE_ACME` | `true` switches from self-signed to ACME. |
 | `ENCLAVE_ACME_DIRECTORY` | `letsencrypt-staging` or an `https://` directory URL. |

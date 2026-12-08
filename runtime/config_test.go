@@ -241,6 +241,32 @@ func TestConfigValidate(t *testing.T) {
 			mutate:  func(c *Config) { c.FQDN = "" },
 			wantErr: "config is missing FQDN",
 		},
+		{
+			// The public proxy forwards to the application port, so a runtime
+			// listener there would answer clients in the application's place.
+			name: "application port is the IMDS forwarder to the host",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = defaultViproxyIn, "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			name:    "application port is the internal API listener",
+			mutate:  func(c *Config) { c.AppPort = strconv.Itoa(intPort) },
+			wantErr: "is the internal API listener",
+		},
+		{
+			name:    "application port is the public TLS listener",
+			mutate:  func(c *Config) { c.AppPort = strconv.Itoa(extPort) },
+			wantErr: "is the public TLS listener",
+		},
+		{
+			// A VSOCK forwarder owns no loopback port.
+			name: "application port matching a VSOCK forwarder port is fine",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = "3:8002", "8002"
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := valid()
@@ -604,6 +630,53 @@ func TestApplySSMOverlay(t *testing.T) {
 
 		require.ErrorContains(t, err, "invalid application port")
 		require.Equal(t, testCfg.AppPort, cfg.AppPort)
+	})
+
+	// The overlay is host-written and unmeasured, so it must never aim the public
+	// proxy at a runtime listener, least of all the IMDS forwarder to the host.
+	t.Run("rejects an application port the runtime owns", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			port string
+			want []any
+		}{
+			{
+				name: "the IMDS forwarder to the host",
+				port: "80",
+				want: []any{"application port 80 is the IMDS forwarder to the host", "7074"},
+			},
+			{
+				name: "the internal API listener",
+				port: "8080",
+				want: []any{"application port 8080 is the internal API listener", "7074"},
+			},
+			{
+				name: "the public TLS listener",
+				port: "443",
+				want: []any{"application port 443 is the public TLS listener", "7074"},
+			},
+			{
+				name: "a free port is still applied",
+				port: "9090",
+				want: []any{"", "9090"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testConfig()
+				cfg.ExtPort, cfg.IntPort = extPort, intPort
+				cfg.ViproxyInAddr = defaultViproxyIn
+
+				err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
+					path(envAppPort): tc.port,
+				}))
+
+				got := ""
+				if err != nil {
+					got = err.Error()
+				}
+				require.Equal(t, tc.want, []any{got, cfg.AppPort})
+			})
+		}
 	})
 
 	t.Run("rejects colliding telemetry names", func(t *testing.T) {

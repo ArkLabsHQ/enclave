@@ -356,11 +356,6 @@ func TestMigrationIntentIgnoresVersionsWithoutComplianceRetention(t *testing.T) 
 			retainUntil: published.Add(prodRetention),
 		},
 		{
-			name:        "no lock at all",
-			lockMode:    "",
-			retainUntil: published.Add(prodRetention),
-		},
-		{
 			name:     "no retain-until date",
 			lockMode: s3types.ObjectLockModeCompliance,
 		},
@@ -387,6 +382,36 @@ func TestMigrationIntentIgnoresVersionsWithoutComplianceRetention(t *testing.T) 
 	}
 }
 
+// S3 reports no lock at all when the reader lacks s3:GetObjectRetention, so a
+// host could otherwise hide an abort and leave the target it cancelled in force.
+// A lock the log cannot read has to stop it instead.
+func TestMigrationIntentRefusesAnAbortWhoseLockIsUnreadable(t *testing.T) {
+	cancelled, next := strings.Repeat("cd", 48), strings.Repeat("ce", 48)
+	published := time.Now().Add(-time.Hour)
+	fx := newMigrationIntentFixture(t)
+	seed := func(
+		sequence uint64,
+		action, target string,
+		lockMode s3types.ObjectLockMode,
+		retainUntil time.Time,
+	) {
+		fx.s3.putRawObjectLockedAt(
+			migrationIntentObjectKey(fx.source, sequence),
+			fx.object(t, sequence, action, target, migrationIntentTestBucket, fx.pcr0),
+			published, lockMode, retainUntil,
+		)
+	}
+	compliance := s3types.ObjectLockModeCompliance
+	seed(1, migrationIntentRequested, cancelled, compliance, published.Add(prodRetention))
+	seed(2, migrationIntentAborted, cancelled, "", time.Time{})
+	seed(3, migrationIntentRequested, next, compliance, published.Add(prodRetention))
+
+	head, err := fx.log.Head(context.Background(), fx.source)
+
+	require.ErrorIs(t, err, errMigrationIntentStoreUnavailable)
+	require.Nil(t, head, "the cancelled target must not come back into force")
+}
+
 func TestMigrationIntentListRecordsServesLockedRecordsUnverified(t *testing.T) {
 	ctx := context.Background()
 	target := strings.Repeat("cd", 48)
@@ -394,10 +419,11 @@ func TestMigrationIntentListRecordsServesLockedRecordsUnverified(t *testing.T) {
 	requested, err := fx.log.Request(ctx, fx.source, target)
 	require.NoError(t, err)
 	stored := fx.s3.objects[migrationIntentObjectKey(fx.source, requested.Sequence)][0]
-	// An unlocked version is not a record.
+	// A version S3 reports as bypassable is not a record.
+	unretained := time.Now()
 	fx.s3.putRawObjectLockedAt(migrationIntentObjectKey(fx.source, 2),
 		fx.object(t, 2, migrationIntentAborted, target, fx.log.bucket, fx.pcr0),
-		time.Now(), "", time.Time{})
+		unretained, s3types.ObjectLockModeGovernance, unretained.Add(prodRetention))
 	// A locked record another enclave attested is served as stored; verifiers
 	// reject it, as the runtime does.
 	forged := fx.object(t, 3, migrationIntentAborted, target, fx.log.bucket,

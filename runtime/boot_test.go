@@ -932,30 +932,49 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 	}
 
 	// Keep the predecessor and signed intents valid; only one record's S3 Object
-	// Lock metadata changes. An unprotected record must not authorize adoption:
-	// without the request nothing stands, without the handoff it is not finalised.
+	// Lock metadata changes. A record S3 reports as unprotected must not authorize
+	// adoption: without the request nothing stands, without the handoff it is not
+	// finalised. A lock S3 reports nothing about stops the boot instead, since a
+	// reader denied s3:GetObjectRetention cannot tell it from an unprotected one.
 	for _, tc := range []struct {
-		name   string
-		weaken func(*fakeS3Object)
+		name    string
+		weaken  func(*fakeS3Object)
+		wantErr string
 	}{
-		{"missing compliance mode", func(o *fakeS3Object) { o.lockMode = "" }},
-		{"governance instead of compliance", func(o *fakeS3Object) {
-			o.lockMode = s3types.ObjectLockModeGovernance
-		}},
-		{"missing retention deadline", func(o *fakeS3Object) { o.retainUntil = time.Time{} }},
-		{"retention below tolerated minimum", func(o *fakeS3Object) {
-			cfg := migrationTestCfg()
-			o.retainUntil = o.lastModified.Add(
-				cfg.IntentRetention - cfg.IntentWriteTimeout - time.Second,
-			)
-		}},
+		{
+			name:    "no lock reported",
+			weaken:  func(o *fakeS3Object) { o.lockMode = "" },
+			wantErr: "reports no Object Lock",
+		},
+		{
+			name: "governance instead of compliance",
+			weaken: func(o *fakeS3Object) {
+				o.lockMode = s3types.ObjectLockModeGovernance
+			},
+			wantErr: "holds no handoff",
+		},
+		{
+			name:    "missing retention deadline",
+			weaken:  func(o *fakeS3Object) { o.retainUntil = time.Time{} },
+			wantErr: "holds no handoff",
+		},
+		{
+			name: "retention below tolerated minimum",
+			weaken: func(o *fakeS3Object) {
+				cfg := migrationTestCfg()
+				o.retainUntil = o.lastModified.Add(
+					cfg.IntentRetention - cfg.IntentWriteTimeout - time.Second,
+				)
+			},
+			wantErr: "holds no handoff",
+		},
 	} {
 		for i, record := range []string{"request", "handoff"} {
 			t.Run("refuses "+record+" with "+tc.name, func(t *testing.T) {
 				a := valid()
 				a.intents[i].weaken = tc.weaken
 				out := adopt(t, a)
-				require.ErrorContains(t, out.err, "holds no handoff")
+				require.ErrorContains(t, out.err, tc.wantErr)
 				refused(t, out)
 			})
 		}

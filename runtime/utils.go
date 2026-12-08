@@ -107,8 +107,8 @@ func forEachObjectVersion(
 
 // readLockedVersion returns one exact version's body if it is a single-part
 // upload retained under compliance mode for the configured period. Any other
-// version reports false and is logged as what; a failed read is an error
-// wrapping storeErr.
+// version reports false and is logged as what; a failed read, or a version whose
+// lock S3 declines to report, is an error wrapping storeErr.
 func readLockedVersion(
 	ctx context.Context,
 	s3api S3API,
@@ -135,6 +135,14 @@ func readLockedVersion(
 	if out.PartsCount != nil {
 		slog.Warn("ignoring multipart "+what, "key", key, "version", versionID)
 		return nil, false, nil
+	}
+	// S3 omits the lock headers unless the reader holds s3:GetObjectRetention, so an
+	// empty mode is no answer rather than proof that the version is unretained.
+	if out.ObjectLockMode == "" {
+		return nil, false, fmt.Errorf(
+			"%w: %s %q version %q reports no Object Lock, so its retention cannot be checked",
+			storeErr, what, key, versionID,
+		)
 	}
 	if !compliesWithObjectLock(what, key, versionID, publishedAt, out, retention, writeBudget) {
 		return nil, false, nil

@@ -79,30 +79,34 @@ func TestTTLCacheGet(t *testing.T) {
 	}
 }
 
+// Callers asking for a key while it loads share that one load.
 func TestTTLCacheSharesOneLoad(t *testing.T) {
 	cache := newTTLCache[string](time.Hour, 8)
-	started, release := make(chan struct{}), make(chan struct{})
-	var loads atomic.Int32
-	load := func(context.Context) (string, bool, error) {
-		if loads.Add(1) == 1 {
-			close(started)
+	loadStarted, finishLoad := make(chan struct{}), make(chan struct{})
+	var loadCount atomic.Int32
+	slowLoad := func(context.Context) (string, bool, error) {
+		if loadCount.Add(1) == 1 {
+			close(loadStarted) // a second load fails the count below instead of panicking here
 		}
-		<-release
+		<-finishLoad
 		return "one", true, nil
 	}
-	values := make(chan string, 2)
-	read := func() {
-		value, _ := cache.get(context.Background(), "a", load)
-		values <- value
+	readings := make(chan string, 2)
+	readA := func() {
+		value, _ := cache.get(context.Background(), "a", slowLoad)
+		readings <- value
 	}
 
-	go read()
-	<-started
-	go read()
-	time.Sleep(20 * time.Millisecond) // lets the second caller join the load
-	close(release)
+	go readA()
+	<-loadStarted // the first caller is inside the load
+	go readA()
+	time.Sleep(20 * time.Millisecond) // lets the second caller join it
+	close(finishLoad)
 
-	require.Equal(t, []any{"one", "one", int32(1)}, []any{<-values, <-values, loads.Load()})
+	// Two callers, one load: the second shares the first's result.
+	require.Equal(t,
+		[]any{"one", "one", int32(1)},
+		[]any{<-readings, <-readings, loadCount.Load()})
 }
 
 // A caller whose context ends stops waiting; the load it started still lands in the cache.

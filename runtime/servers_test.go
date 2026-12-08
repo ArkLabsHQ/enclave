@@ -1380,12 +1380,13 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	// A handoff names the key its snapshot hands off, with that key's latest
 	// state; the log is reused for migrationReadTTL.
 	t.Run("a handoff carries its key's state, cached", func(t *testing.T) {
-		handedOff := strings.Repeat("56", 48)
-		handoff := fx.finalised(t, 2, fx.handoff(t, strings.Repeat("78", 48), "successor-key"))
+		targetPCR0 := strings.Repeat("56", 48)
+		targetKMSKeyID := "successor-key"
+		finalisationRecord := fx.finalised(t, 2, fx.handoff(t, strings.Repeat("78", 48), targetKMSKeyID))
 		handoffPublished := time.Now().Add(-time.Minute).UTC()
-		fx.s3.putRawObjectAt(migrationIntentObjectKey(handedOff, 2), handoff, handoffPublished)
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2), finalisationRecord, handoffPublished)
 		audit := migration.KMSKeyStatus{
-			ID: "successor-key", State: keyStatePendingDeletion,
+			ID: targetKMSKeyID, State: keyStatePendingDeletion,
 			CheckedAt: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC),
 		}
 		m.keyAuditor.readings.store(audit.ID, audit)
@@ -1393,23 +1394,23 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 			t.Helper()
 			rr := httptest.NewRecorder()
 			s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet,
-				"/enclave/v1/migration?pcr0="+handedOff, nil))
+				"/enclave/v1/migration?pcr0="+targetPCR0, nil))
 			require.Equal(t, http.StatusOK, rr.Code)
 			var got MigrationGeneration
 			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
 			return got
 		}
 		want := MigrationGeneration{
-			PCR0: handedOff,
+			PCR0: targetPCR0,
 			Records: []migration.Record{
-				{PublishedAt: handoffPublished, Object: handoff, Key: &audit},
+				{PublishedAt: handoffPublished, Object: finalisationRecord, Key: &audit},
 			},
 		}
 
 		require.Equal(t, want, serve(t))
-		fx.s3.putRawObjectAt(migrationIntentObjectKey(handedOff, 3),
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 3),
 			fx.object(t, 3, migrationIntentRequested, fx.source, fx.log.bucket,
-				mustDecodeHex(t, handedOff)), time.Now())
+				mustDecodeHex(t, targetPCR0)), time.Now())
 		require.Equal(t, want, serve(t), "a record written within the TTL is not served yet")
 	})
 

@@ -1382,9 +1382,11 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	t.Run("a handoff carries its key's state, cached", func(t *testing.T) {
 		targetPCR0 := strings.Repeat("56", 48)
 		targetKMSKeyID := "successor-key"
-		finalisationRecord := fx.finalised(t, 2, fx.handoff(t, strings.Repeat("78", 48), targetKMSKeyID))
+		finalisationRecord := fx.finalised(t, 2,
+			fx.handoff(t, strings.Repeat("78", 48), targetKMSKeyID))
 		handoffPublished := time.Now().Add(-time.Minute).UTC()
-		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2), finalisationRecord, handoffPublished)
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
+			finalisationRecord, handoffPublished)
 		audit := migration.KMSKeyStatus{
 			ID: targetKMSKeyID, State: keyStatePendingDeletion,
 			CheckedAt: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC),

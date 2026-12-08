@@ -162,11 +162,13 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		return fmt.Errorf("failed to resolve migration intent bucket: %w", err)
 	}
 
+	keyAuditor := newKeyAuditor(aws.KMS, migrationReadTTL)
 	migrator, err := NewMigrator(
 		&cfg,
 		nsm,
 		NewSSMTTLCache(ssm, time.Second*5),
 		aws.S3,
+		keyAuditor,
 		migrationIntentBucket,
 	)
 	if err != nil {
@@ -196,12 +198,6 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	}
 
 	migrator.SetSnapshot(result.snapshot)
-
-	servers.SetAncestry(
-		ctx, NewAncestry(
-			&cfg, aws.S3, nsm, migrationIntentBucket, result.kms, result.snapshot,
-		),
-	)
 
 	attData.SetResponseSigningKey(result.responseSigningKey)
 	slog.Info(

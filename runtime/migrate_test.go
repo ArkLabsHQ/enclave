@@ -28,7 +28,7 @@ func TestMigratorPreviousPCR0Info(t *testing.T) {
 		m, err := NewMigrator(
 			successorTestCfg(previous),
 			kmsTestNSMWithPCR0(t, infoPCR0Bytes), NewSSM(&fakeSSM{err: errors.New("ssm down")}),
-			s3f, migrationIntentTestBucket,
+			s3f, newKeyAuditor(newFakeKMS(), migrationReadTTL), migrationIntentTestBucket,
 		)
 		require.NoError(t, err)
 		return m
@@ -232,6 +232,11 @@ func TestHandOffToSuccessor(t *testing.T) {
 		ssmf := &fakeSSM{params: map[string]string{}}
 		ssm := NewSSM(ssmf)
 		s3f := newFakeS3()
+		// The predecessor's genesis snapshot, which the successor's genesis lookup follows.
+		predecessorState := &snapshotTestFixture{s3f: s3f, signer: session.nsm}
+		predecessorState.seed(t, oldPCR0, predecessorState.body(
+			t, testGenerationSnapshot(oldPCR0, nil, "old-key"), nil,
+		), time.Now())
 		kmsf := newFakeKMS()
 		sts := &fakeSTS{arn: testRoleARN}
 		fx := &startMigrationFixture{

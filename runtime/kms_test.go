@@ -245,7 +245,7 @@ func TestKeyState(t *testing.T) {
 				},
 			}
 
-			got := (&kmsW{cfg: testCfg, kms: fake}).KeyState(context.Background(), "key-1")
+			got := (&keyAuditor{kms: fake}).describeKeyState(context.Background(), "key-1")
 
 			require.Equal(t, tc.wantState, got)
 			require.Equal(t, 1, fake.describeCalls)
@@ -256,7 +256,7 @@ func TestKeyState(t *testing.T) {
 func TestKeyStateDeleted(t *testing.T) {
 	fake := newFakeKMS()
 
-	got := (&kmsW{cfg: testCfg, kms: fake}).KeyState(context.Background(), "gone")
+	got := (&keyAuditor{kms: fake}).describeKeyState(context.Background(), "gone")
 
 	require.Equal(t, keyStateDeleted, got)
 	require.Equal(t, 1, fake.describeCalls)
@@ -268,7 +268,7 @@ func TestKeyStateUnknown(t *testing.T) {
 		fake.putKey("key-1", "{}")
 		fake.describeNilMetadata = true
 
-		got := (&kmsW{cfg: testCfg, kms: fake}).KeyState(context.Background(), "key-1")
+		got := (&keyAuditor{kms: fake}).describeKeyState(context.Background(), "key-1")
 
 		require.Equal(t, keyStateUnknown, got)
 	})
@@ -277,7 +277,7 @@ func TestKeyStateUnknown(t *testing.T) {
 		fake := newFakeKMS()
 		fake.describeErr = &kmstypes.KMSInvalidStateException{Message: aws.String("bad state")}
 
-		got := (&kmsW{cfg: testCfg, kms: fake}).KeyState(context.Background(), "key-1")
+		got := (&keyAuditor{kms: fake}).describeKeyState(context.Background(), "key-1")
 
 		require.Equal(t, keyStateUnknown, got)
 	})
@@ -285,7 +285,7 @@ func TestKeyStateUnknown(t *testing.T) {
 	t.Run("empty key ID", func(t *testing.T) {
 		fake := newFakeKMS()
 
-		got := (&kmsW{cfg: testCfg, kms: fake}).KeyState(context.Background(), "")
+		got := (&keyAuditor{kms: fake}).describeKeyState(context.Background(), "")
 
 		require.Equal(t, keyStateUnknown, got)
 		require.Zero(t, fake.describeCalls)

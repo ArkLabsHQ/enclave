@@ -25,6 +25,10 @@ import (
 const (
 	successorClaimSchemaV1     = "enclave.successor_claim.v1"
 	migrationChallengeSchemaV1 = "enclave.migration_challenge.v1"
+
+	// migrationReadTTL is how long served intent logs and key states are reused.
+	migrationReadTTL          = time.Minute
+	migrationReadCacheEntries = 1024
 )
 
 // migrationAttestationPayload binds an attestation to its state namespace
@@ -100,6 +104,7 @@ type Migrator interface {
 	)
 	AwaitCandidateHandoff(ctx context.Context) error
 
+	CurrentPCR0() string
 	PreviousPCR0Info(ctx context.Context) (*PreviousPCR0Info, error)
 
 	SetSnapshot(snapshot Snapshot)
@@ -108,6 +113,7 @@ type Migrator interface {
 	CandidateInfo(ctx context.Context) (*CandidateInfo, error)
 	MigrationIntentBucket() string
 	MigrationGeneration(ctx context.Context, pcr0 string) (*MigrationGeneration, error)
+	Genesis(ctx context.Context) *GenesisInfo
 }
 
 type migrator struct {
@@ -123,6 +129,9 @@ type migrator struct {
 
 	snapshot atomic.Pointer[Snapshot]
 
+	keyAuditor  *keyAuditor
+	generations *ttlCache[*MigrationGeneration]
+
 	answeredChallenge string
 	s3                S3API
 }
@@ -133,12 +142,14 @@ func NewMigrator(
 	nsm NSM,
 	ssm SSM,
 	s3 S3API,
+	keyAuditor *keyAuditor,
 	migrationIntentBucketName string,
 ) (Migrator, error) {
 	m, err := newMigrator(cfg, nsm, ssm, s3, migrationIntentBucketName)
 	if err != nil {
 		return nil, err
 	}
+	m.keyAuditor = keyAuditor
 	return m, nil
 }
 
@@ -161,18 +172,24 @@ func newMigrator(
 		return nil, err
 	}
 	return &migrator{
-		cfg:    cfg,
-		nsm:    nsm,
-		pcr0:   hex.EncodeToString(pcr0),
-		ssm:    ssm,
-		intent: intent,
-		s3:     s3,
-		bucket: migrationIntentBucketName,
+		cfg:         cfg,
+		nsm:         nsm,
+		pcr0:        hex.EncodeToString(pcr0),
+		ssm:         ssm,
+		intent:      intent,
+		s3:          s3,
+		bucket:      migrationIntentBucketName,
+		generations: newTTLCache[*MigrationGeneration](migrationReadTTL, migrationReadCacheEntries),
 	}, nil
 }
 
 func (m *migrator) SetSnapshot(snapshot Snapshot) {
 	m.snapshot.Store(&snapshot)
+}
+
+// CurrentPCR0 is this enclave's own PCR0, in hex.
+func (m *migrator) CurrentPCR0() string {
+	return m.pcr0
 }
 
 func (m *migrator) PreviousPCR0Info(context.Context) (*PreviousPCR0Info, error) {
@@ -185,6 +202,21 @@ func (m *migrator) PreviousPCR0Info(context.Context) (*PreviousPCR0Info, error) 
 		PCR0:        snapshot.predecessorPCR0,
 		Attestation: snapshot.transitionReceipt,
 	}, nil
+}
+
+// Genesis reports the chain's first generation and its key's status, once boot has found it.
+func (m *migrator) Genesis(ctx context.Context) *GenesisInfo {
+	snapshot := m.snapshot.Load()
+	if snapshot == nil {
+		return nil
+	}
+	if snapshot.genesisPCR0 == "" {
+		return nil
+	}
+	return &GenesisInfo{
+		PCR0: snapshot.genesisPCR0,
+		Key:  m.keyAuditor.audit(ctx, snapshot.genesisKMSKeyID),
+	}
 }
 
 func (m *migrator) CandidateInfo(ctx context.Context) (*CandidateInfo, error) {
@@ -337,18 +369,39 @@ func (m *migrator) MigrationIntentBucket() string {
 }
 
 // MigrationGeneration returns the intent log written by pcr0, or by this
-// enclave when pcr0 is empty, with each record as stored.
+// enclave when pcr0 is empty, with each record as stored and the state of each
+// handed-off key. Only the HTTP handler reads it, so it is cached.
 func (m *migrator) MigrationGeneration(
 	ctx context.Context, pcr0 string,
 ) (*MigrationGeneration, error) {
 	if pcr0 == "" {
 		pcr0 = m.pcr0
 	}
-	records, err := m.intent.listRecords(ctx, pcr0)
-	if err != nil {
-		return nil, err
-	}
-	return &MigrationGeneration{PCR0: pcr0, Records: records}, nil
+	return m.generations.get(ctx, pcr0,
+		func(ctx context.Context) (*MigrationGeneration, bool, error) {
+			records, err := m.intent.listRecords(ctx, pcr0)
+			if err != nil {
+				return nil, false, err
+			}
+			for i, record := range records {
+				entry, err := decodeMigrationIntentObject(record.Object)
+				if err != nil {
+					continue
+				}
+				if entry.Action != migrationIntentFinalised {
+					continue
+				}
+				// An undecodable snapshot names no key; verifiers ignore the record anyway.
+				snapshot, err := decodeSnapshot(m.cfg, entry.FinalisedSnapshot)
+				if err != nil {
+					continue
+				}
+				audit := m.keyAuditor.audit(ctx, snapshot.kmsKeyID)
+				records[i].Key = &audit
+			}
+			// The caller picks the PCR0, so only logs that exist are kept.
+			return &MigrationGeneration{PCR0: pcr0, Records: records}, len(records) > 0, nil
+		})
 }
 
 func (m *migrator) advanceMigration(ctx context.Context) error {

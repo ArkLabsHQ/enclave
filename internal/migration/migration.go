@@ -53,6 +53,15 @@ type ObjectV1 struct {
 type Record struct {
 	PublishedAt time.Time       `json:"published_at"`
 	Object      json.RawMessage `json:"object"`
+	// Key is the serving enclave's reading of a finalised record's KMS key, outside the attested object.
+	Key *KMSKeyStatus `json:"key,omitempty"`
+}
+
+// KMSKeyStatus is the serving enclave's latest reading of a KMS key's state.
+type KMSKeyStatus struct {
+	ID        string    `json:"id"`
+	State     string    `json:"state"`
+	CheckedAt time.Time `json:"checked_at"`
 }
 
 // Generation is the intent log written by the enclave measured as PCR0.

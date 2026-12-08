@@ -26,6 +26,8 @@ type VerifiedMigrationRecord struct {
 	PublishedAt time.Time
 	// AttestedAt is when the source enclave attested the record.
 	AttestedAt time.Time
+	// Key is the serving enclave's reading of the KMS key a handoff created.
+	Key *migration.KMSKeyStatus
 }
 
 // MigrationHandoff is a finalised handoff and the request it stood on.
@@ -164,6 +166,7 @@ func verifyGeneration(
 			SourcePCR0:  generation.PCR0,
 			PublishedAt: record.PublishedAt,
 			AttestedAt:  attestedAt,
+			Key:         record.Key,
 		})
 		intents = append(intents, intent)
 	}

@@ -21,9 +21,9 @@ import (
 	"net/http/httputil"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/ArkLabsHQ/enclave/internal/signing"
 	"github.com/ArkLabsHQ/enclave/runtime/nitriding"
 	"go.opentelemetry.io/otel"
@@ -61,6 +61,7 @@ type RuntimeInfo struct {
 	Version                  string           `json:"version"`
 	Status                   string           `json:"status"`
 	Candidate                *CandidateInfo   `json:"candidate,omitempty"`
+	CurrentPCR0              string           `json:"current_pcr0"`
 	PreviousPCR0             string           `json:"previous_pcr0"`
 	PreviousPCR0Attestation  string           `json:"previous_pcr0_attestation,omitempty"`
 	MigrationCooldownSeconds int              `json:"migration_cooldown_seconds"`
@@ -68,16 +69,21 @@ type RuntimeInfo struct {
 	Migration                *MigrationStatus `json:"migration"`
 	UpstreamApp              UpstreamAppInfo  `json:"upstream_app"`
 	KMSKeyLocked             bool             `json:"kms_key_locked"`
-	Ancestry                 *AncestryInfo    `json:"ancestry,omitempty"`
+	Genesis                  *GenesisInfo     `json:"genesis,omitempty"`
 	// Error says why boot stopped, when Status is failed.
 	Error string `json:"error,omitempty"`
+}
+
+// GenesisInfo is the chain's first generation and its KMS key's status.
+type GenesisInfo struct {
+	PCR0 string                 `json:"pcr0"`
+	Key  migration.KMSKeyStatus `json:"key"`
 }
 
 type Servers interface {
 	Start(ctx context.Context, cfg Config) error
 	ConfigureEnclaveInfoHandler(migrator Migrator) error
 	ReportBootFailure(err error)
-	SetAncestry(ctx context.Context, ancestry Ancestry)
 }
 
 type servers struct {
@@ -88,8 +94,7 @@ type servers struct {
 	em  *http.ServeMux
 	rt  RuntimeState
 
-	attData  *AttestationData
-	ancestry atomic.Value // Ancestry, set once state is established
+	attData *AttestationData
 }
 
 func SetupHttpServers(
@@ -225,12 +230,6 @@ func registerRuntimeV1Handlers(
 	)
 }
 
-// SetAncestry starts the audit after boot establishes lineage.
-func (s *servers) SetAncestry(ctx context.Context, ancestry Ancestry) {
-	ancestry.Start(ctx)
-	s.ancestry.Store(ancestry)
-}
-
 func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 	info := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -248,12 +247,6 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 				http.StatusInternalServerError)
 			return
 		}
-		// Snapshot is local and cannot fail.
-		var ancestryInfo *AncestryInfo
-		if ancestry, ok := s.ancestry.Load().(Ancestry); ok {
-			ancestryInfo = ancestry.Snapshot()
-		}
-
 		status := s.rt.Status()
 		var candidate *CandidateInfo
 		if status == runtimeStatusCandidate {
@@ -268,6 +261,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 			Version:                  Version,
 			Status:                   status,
 			Candidate:                candidate,
+			CurrentPCR0:              migrator.CurrentPCR0(),
 			PreviousPCR0:             prevInfo.PCR0,
 			PreviousPCR0Attestation:  prevInfo.Attestation,
 			MigrationCooldownSeconds: int(s.cfg.MigrationCooldown.Seconds()),
@@ -275,7 +269,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 			Migration:                migrationStatus,
 			UpstreamApp:              s.rt.UpstreamAppInfo(),
 			KMSKeyLocked:             s.cfg.KMSLocked,
-			Ancestry:                 ancestryInfo,
+			Genesis:                  migrator.Genesis(r.Context()),
 		})
 	}
 	// Signed on request like application responses, once the signing key exists.

@@ -699,6 +699,58 @@ func TestExternalMuxSeparatesRuntimeAndApplicationRoutes(t *testing.T) {
 	})
 }
 
+func TestProxiedRequestCarriesTheHTTPSScheme(t *testing.T) {
+	var scheme string
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scheme = r.Header.Get("X-Forwarded-Proto")
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	// An https target marks the request as arriving over TLS, as the public listener's do.
+	r := httptest.NewRequest(http.MethodGet, "https://enclave.test/anything", nil)
+	r.Header.Set("X-Forwarded-Proto", "http")
+	rr := httptest.NewRecorder()
+	s.em.ServeHTTP(rr, r)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, "https", scheme)
+}
+
+// A query part Go cannot parse, such as one with a semicolon, still reaches the application.
+func TestProxiedRequestKeepsTheQueryAsSent(t *testing.T) {
+	var query string
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	r := httptest.NewRequest(http.MethodGet, "https://enclave.test/search?q=a;b&limit=10", nil)
+	rr := httptest.NewRecorder()
+	s.em.ServeHTTP(rr, r)
+
+	require.Equal(t, []any{http.StatusOK, "q=a;b&limit=10"}, []any{rr.Code, query})
+}
+
 type recordedSpans struct {
 	spans []sdktrace.ReadOnlySpan
 }

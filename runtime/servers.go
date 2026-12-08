@@ -103,7 +103,15 @@ func SetupHttpServers(
 	http.DefaultTransport.(*http.Transport).MaxIdleConnsPerHost = 500
 	http.DefaultTransport.(*http.Transport).MaxIdleConns = 500
 
-	revProxy := httputil.NewSingleHostReverseProxy(cfg.AppWebSrv)
+	revProxy := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			// Pass the query as sent; Go would drop parts it cannot parse.
+			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			r.SetURL(cfg.AppWebSrv)
+			r.Out.Host = r.In.Host // the app keeps seeing the host the client asked for
+			r.SetXForwarded()
+		},
+	}
 	revProxy.BufferPool = nitriding.NewBufPool()
 	revProxy.Transport = upstreamTransport(cfg.UpstreamProtocol)
 	if cfg.ExportTraces {

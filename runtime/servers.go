@@ -103,12 +103,14 @@ func SetupHttpServers(
 	http.DefaultTransport.(*http.Transport).MaxIdleConnsPerHost = 500
 	http.DefaultTransport.(*http.Transport).MaxIdleConns = 500
 
-	revProxy := httputil.NewSingleHostReverseProxy(cfg.AppWebSrv)
-	direct := revProxy.Director
-	revProxy.Director = func(r *http.Request) {
-		direct(r)
-		// Only the TLS listener proxies, so a client-sent value is replaced.
-		r.Header.Set("X-Forwarded-Proto", "https")
+	revProxy := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			// Pass the query as sent; Go would drop parts it cannot parse.
+			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			r.SetURL(cfg.AppWebSrv)
+			r.Out.Host = r.In.Host // the app keeps seeing the host the client asked for
+			r.SetXForwarded()
+		},
 	}
 	revProxy.BufferPool = nitriding.NewBufPool()
 	revProxy.Transport = upstreamTransport(cfg.UpstreamProtocol)

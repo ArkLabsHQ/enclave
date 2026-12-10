@@ -1164,8 +1164,11 @@ answer wins. Predecessor replicas share the challenge and intent chain.
    is unnecessary and is ignored.
 4. After the cooldown, the predecessor creates the successor's KMS key and
    encrypts the seed and TLS key under it. Nothing has left the enclave yet. It
-   then re-checks the intent and its migration lease, and records one
-   `finalised` intent carrying the successor's snapshot.
+   then re-checks the intent, the abort parameter and its migration lease, and
+   records one `finalised` intent carrying the successor's snapshot.
+   The abort is re-read because minting the key takes seconds and only a poll
+   records an abort; a write that lands in the instant before the record is
+   still too late, so abort during the cooldown rather than on its expiry.
    Its attestation is the transition receipt. That record is the handoff: the
    commit, the release of the ciphertexts and the audit trail are the same
    locked write.

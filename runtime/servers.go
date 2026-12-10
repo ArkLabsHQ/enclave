@@ -269,7 +269,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 			Migration:                migrationStatus,
 			UpstreamApp:              s.rt.UpstreamAppInfo(),
 			KMSKeyLocked:             s.cfg.KMSLocked,
-			Genesis:                  migrator.Genesis(r.Context()),
+			Genesis:                  migrator.GenesisInfo(r.Context()),
 		})
 	}
 	// Signed on request like application responses, once the signing key exists.

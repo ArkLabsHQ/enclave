@@ -1086,8 +1086,8 @@ func TestMigrationSnapshotOutlivesItsHandoff(t *testing.T) {
 	require.Equal(t, genesis.masterSeed, resumed.masterSeed)
 	require.Len(t, fx.s3f.objects[snapshotObjectKey(greenHex)], 1)
 	requireNoGenerationSSMReads(t, fx.ssmf)
-	auditor := &keyAuditor{kms: fx.kmsf}
-	require.Equal(t, keyStateDeleted, auditor.describeKeyState(ctx, genesis.kms.KeyID()))
+	require.Equal(t, keyStateDeleted,
+		(&migrator{kmsAPI: fx.kmsf}).describeKeyState(ctx, genesis.kms.KeyID()))
 }
 
 // stateOriginTestPCR0Hex is the PCR0 every boot test runs as.

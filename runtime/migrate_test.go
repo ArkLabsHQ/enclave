@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/hf/nsm/request"
@@ -28,7 +29,7 @@ func TestMigratorPreviousPCR0Info(t *testing.T) {
 		m, err := NewMigrator(
 			successorTestCfg(previous),
 			kmsTestNSMWithPCR0(t, infoPCR0Bytes), NewSSM(&fakeSSM{err: errors.New("ssm down")}),
-			s3f, newKeyAuditor(newFakeKMS(), migrationReadTTL), migrationIntentTestBucket,
+			s3f, newFakeKMS(), migrationIntentTestBucket,
 		)
 		require.NoError(t, err)
 		return m
@@ -55,6 +56,29 @@ func TestMigratorPreviousPCR0Info(t *testing.T) {
 	info, err = successor.PreviousPCR0Info(ctx)
 	require.NoError(t, err)
 	require.Equal(t, &PreviousPCR0Info{PCR0: predecessor, Attestation: "transition"}, info)
+}
+
+// A caller that stops waiting for KMS still gets the genesis, its key state unknown.
+func TestMigratorGenesisInfoReportsUnknownWhenCallerStops(t *testing.T) {
+	kms := newFakeKMS()
+	m := &migrator{cfg: testCfg, kmsAPI: kms, genesisInfo: newTTLCache[*GenesisInfo](1)}
+	m.SetSnapshot(Snapshot{genesisPCR0: "genesis", genesisKMSKeyID: "genesis-key"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Holding the fake's lock keeps KMS from answering before the caller gives up.
+	kms.mu.Lock()
+	defer kms.mu.Unlock()
+
+	got := m.GenesisInfo(ctx)
+
+	require.NotNil(t, got)
+	want := &GenesisInfo{
+		PCR0: "genesis",
+		Key: migration.KMSKeyStatus{
+			ID: "genesis-key", State: keyStateUnknown, CheckedAt: got.Key.CheckedAt,
+		},
+	}
+	require.Equal(t, want, got)
 }
 
 func TestMigratorMigrationStatus(t *testing.T) {

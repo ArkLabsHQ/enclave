@@ -19,6 +19,9 @@ import (
 	"time"
 
 	"github.com/ArkLabsHQ/enclave/internal/migration"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	kmscmd "github.com/aws/aws-sdk-go-v2/service/kms"
+	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/fxamacker/cbor/v2"
 )
 
@@ -26,9 +29,12 @@ const (
 	successorClaimSchemaV1     = "enclave.successor_claim.v1"
 	migrationChallengeSchemaV1 = "enclave.migration_challenge.v1"
 
-	// migrationReadTTL is how long served intent logs and key states are reused.
+	// migrationReadTTL is how long served intent logs and key states are reused by default.
 	migrationReadTTL          = time.Minute
+	maxMigrationReadTTL       = 10 * time.Minute
 	migrationReadCacheEntries = 1024
+	// unknownKeyStateTTL caps reuse of an unknown key state, so a failed read retries soon.
+	unknownKeyStateTTL = 5 * time.Second
 )
 
 // migrationAttestationPayload binds an attestation to its state namespace
@@ -113,7 +119,7 @@ type Migrator interface {
 	CandidateInfo(ctx context.Context) (*CandidateInfo, error)
 	MigrationIntentBucket() string
 	MigrationGeneration(ctx context.Context, pcr0 string) (*MigrationGeneration, error)
-	Genesis(ctx context.Context) *GenesisInfo
+	GenesisInfo(ctx context.Context) *GenesisInfo
 }
 
 type migrator struct {
@@ -129,8 +135,9 @@ type migrator struct {
 
 	snapshot atomic.Pointer[Snapshot]
 
-	keyAuditor  *keyAuditor
+	kmsAPI      KMSAPI // reads the key states /enclave/v1/info and /migration report
 	generations *ttlCache[*MigrationGeneration]
+	genesisInfo *ttlCache[*GenesisInfo] // one entry: one genesis per boot
 
 	answeredChallenge string
 	s3                S3API
@@ -142,14 +149,14 @@ func NewMigrator(
 	nsm NSM,
 	ssm SSM,
 	s3 S3API,
-	keyAuditor *keyAuditor,
+	kmsAPI KMSAPI,
 	migrationIntentBucketName string,
 ) (Migrator, error) {
 	m, err := newMigrator(cfg, nsm, ssm, s3, migrationIntentBucketName)
 	if err != nil {
 		return nil, err
 	}
-	m.keyAuditor = keyAuditor
+	m.kmsAPI = kmsAPI
 	return m, nil
 }
 
@@ -179,7 +186,8 @@ func newMigrator(
 		intent:      intent,
 		s3:          s3,
 		bucket:      migrationIntentBucketName,
-		generations: newTTLCache[*MigrationGeneration](migrationReadTTL, migrationReadCacheEntries),
+		generations: newTTLCache[*MigrationGeneration](migrationReadCacheEntries),
+		genesisInfo: newTTLCache[*GenesisInfo](1),
 	}, nil
 }
 
@@ -204,8 +212,8 @@ func (m *migrator) PreviousPCR0Info(context.Context) (*PreviousPCR0Info, error) 
 	}, nil
 }
 
-// Genesis reports the chain's first generation and its key's status, once boot has found it.
-func (m *migrator) Genesis(ctx context.Context) *GenesisInfo {
+// GenesisInfo reports the chain's first generation and its key's status, once boot has found it.
+func (m *migrator) GenesisInfo(ctx context.Context) *GenesisInfo {
 	snapshot := m.snapshot.Load()
 	if snapshot == nil {
 		return nil
@@ -213,10 +221,33 @@ func (m *migrator) Genesis(ctx context.Context) *GenesisInfo {
 	if snapshot.genesisPCR0 == "" {
 		return nil
 	}
-	return &GenesisInfo{
-		PCR0: snapshot.genesisPCR0,
-		Key:  m.keyAuditor.audit(ctx, snapshot.genesisKMSKeyID),
+	info, err := m.genesisInfo.get(ctx, snapshot.genesisPCR0,
+		func(ctx context.Context) (*GenesisInfo, time.Duration, error) {
+			genesis := &GenesisInfo{
+				PCR0: snapshot.genesisPCR0,
+				Key: migration.KMSKeyStatus{
+					ID:        snapshot.genesisKMSKeyID,
+					State:     m.describeKeyState(ctx, snapshot.genesisKMSKeyID),
+					CheckedAt: time.Now().UTC(),
+				},
+			}
+			if genesis.Key.State == keyStateUnknown {
+				return genesis, min(m.cfg.MigrationReadTTL, unknownKeyStateTTL), nil
+			}
+			return genesis, m.cfg.MigrationReadTTL, nil
+		})
+	if err != nil {
+		// The caller stopped waiting before the reading arrived.
+		return &GenesisInfo{
+			PCR0: snapshot.genesisPCR0,
+			Key: migration.KMSKeyStatus{
+				ID:        snapshot.genesisKMSKeyID,
+				State:     keyStateUnknown,
+				CheckedAt: time.Now().UTC(),
+			},
+		}
 	}
+	return info
 }
 
 func (m *migrator) CandidateInfo(ctx context.Context) (*CandidateInfo, error) {
@@ -378,30 +409,73 @@ func (m *migrator) MigrationGeneration(
 		pcr0 = m.pcr0
 	}
 	return m.generations.get(ctx, pcr0,
-		func(ctx context.Context) (*MigrationGeneration, bool, error) {
+		func(ctx context.Context) (*MigrationGeneration, time.Duration, error) {
 			records, err := m.intent.listRecords(ctx, pcr0)
 			if err != nil {
-				return nil, false, err
-			}
-			for i, record := range records {
-				entry, err := decodeMigrationIntentObject(record.Object)
-				if err != nil {
-					continue
-				}
-				if entry.Action != migrationIntentFinalised {
-					continue
-				}
-				// An undecodable snapshot names no key; verifiers ignore the record anyway.
-				snapshot, err := decodeSnapshot(m.cfg, entry.FinalisedSnapshot)
-				if err != nil {
-					continue
-				}
-				audit := m.keyAuditor.audit(ctx, snapshot.kmsKeyID)
-				records[i].Key = &audit
+				return nil, 0, err
 			}
 			// The caller picks the PCR0, so only logs that exist are kept.
-			return &MigrationGeneration{PCR0: pcr0, Records: records}, len(records) > 0, nil
+			if len(records) == 0 {
+				return &MigrationGeneration{PCR0: pcr0, Records: records}, 0, nil
+			}
+			ttl := m.cfg.MigrationReadTTL
+			for i, record := range records {
+				keyID, ok := m.handedOffKeyID(record)
+				if !ok {
+					continue
+				}
+				audit := &migration.KMSKeyStatus{
+					ID:        keyID,
+					State:     m.describeKeyState(ctx, keyID),
+					CheckedAt: time.Now().UTC(),
+				}
+				records[i].Key = audit
+				if audit.State == keyStateUnknown {
+					ttl = min(ttl, unknownKeyStateTTL)
+				}
+			}
+			return &MigrationGeneration{PCR0: pcr0, Records: records}, ttl, nil
 		})
+}
+
+// handedOffKeyID is the key a finalised record's snapshot hands its target, if it names one.
+func (m *migrator) handedOffKeyID(record migration.Record) (string, bool) {
+	entry, err := decodeMigrationIntentObject(record.Object)
+	if err != nil {
+		return "", false
+	}
+	if entry.Action != migrationIntentFinalised {
+		return "", false
+	}
+	// An undecodable snapshot names no key; verifiers ignore the record anyway.
+	snapshot, err := decodeSnapshot(m.cfg, entry.FinalisedSnapshot)
+	if err != nil {
+		return "", false
+	}
+	return snapshot.kmsKeyID, true
+}
+
+// describeKeyState reports whether keyID exists, is pending deletion, or is gone.
+func (m *migrator) describeKeyState(ctx context.Context, keyID string) string {
+	if keyID == "" {
+		return keyStateUnknown
+	}
+	out, err := m.kmsAPI.DescribeKey(ctx, &kmscmd.DescribeKeyInput{KeyId: aws.String(keyID)})
+	if err != nil {
+		var notFound *kmstypes.NotFoundException
+		if errors.As(err, &notFound) {
+			return keyStateDeleted
+		}
+		return keyStateUnknown
+	}
+	if out == nil || out.KeyMetadata == nil {
+		return keyStateUnknown
+	}
+	if out.KeyMetadata.KeyState == kmstypes.KeyStatePendingDeletion ||
+		out.KeyMetadata.KeyState == kmstypes.KeyStatePendingReplicaDeletion {
+		return keyStatePendingDeletion
+	}
+	return keyStateExists
 }
 
 func (m *migrator) advanceMigration(ctx context.Context) error {

@@ -29,6 +29,7 @@ func newTestConfig(namespace, appName string, dev bool) *Config {
 		IntentRetention:    prodRetention,
 		IntentWriteTimeout: prodIntentWriteTimeout,
 		MigrationCooldown:  defaultMigrationCooldown,
+		MigrationReadTTL:   migrationReadTTL,
 		ClockSyncInterval:  prodClockSyncInterval,
 		ChildEnv:           make(map[string]string),
 	}
@@ -387,6 +388,36 @@ func TestLoadConfigMigrationCooldown(t *testing.T) {
 				require.Equal(t, tc.want, cfg.MigrationCooldown)
 			})
 		}
+	}
+}
+
+func TestTakeMigrationReadTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		wantTTL     time.Duration
+		wantErr     string
+	}{
+		{name: "unset", wantTTL: time.Minute},
+		{name: "override", value: " 5m ", wantTTL: 5 * time.Minute},
+		{name: "the maximum", value: "10m", wantTTL: 10 * time.Minute},
+		{
+			name: "above the maximum", value: "10m1s",
+			wantErr: "ENCLAVE_MIGRATION_READ_TTL must be at most 10m0s",
+		},
+		{name: "zero", value: "0s", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
+		{name: "negative", value: "-1m", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
+		{
+			name: "unparseable", value: "nope",
+			wantErr: `invalid ENCLAVE_MIGRATION_READ_TTL "nope": time: invalid duration "nope"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envMigrationReadTTL, tc.value)
+
+			ttl, err := takeMigrationReadTTL()
+
+			require.Equal(t, []any{tc.wantTTL, tc.wantErr}, []any{ttl, errorText(err)})
+		})
 	}
 }
 

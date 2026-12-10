@@ -409,6 +409,7 @@ is disabled; the boot fails without it.
 | Variable | Default | Purpose |
 |---|---|---|
 | `ENCLAVE_MIGRATION_COOLDOWN` | `24h` | Overrides the wait between a candidate's attestation being adopted and the handoff committing: the abort window. Can be set in either production or dev mode; unset defaults to 24 hours in both. Must parse as a duration and must not be negative; an explicit `0s` disables the wait. EIF-baked, never read from the SSM overlay. |
+| `ENCLAVE_MIGRATION_READ_TTL` | `1m` | How long `/enclave/v1/migration` logs and KMS key states are reused before they are read again; see [Key audit](#key-audit). Must parse as a positive duration of at most `10m`. EIF-baked, never read from the SSM overlay. |
 | `ENCLAVE_LOG_SHIP_INTERVAL` | `10s` | Export cadence for the runtime's own logs, spans and metrics. The application's cadence is its own exporter's. |
 | `ENCLAVE_LOG_RETENTION_DAYS` | `30` | Retention applied to created log groups. |
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required | Child environment variable that receives the OTLP/HTTP base URL. Must be set in the image. SSM-overridable. |
@@ -942,8 +943,11 @@ deletes it. Each key is reported as `key: {id, state, checked_at}`:
 `deleted`, so a permissions failure or a KMS outage can never be read as proof
 that a retired generation was retired.
 
-A state is read from KMS when asked for and reused for a minute; `checked_at`
-is when it was read. Intent logs are reused for the same minute.
+A state is read from KMS when asked for and reused for
+`ENCLAVE_MIGRATION_READ_TTL`, a minute by default; `checked_at` is when it was
+read. An `unknown` state is reused for only five seconds, so a throttled or
+failed read is retried soon. Intent logs are reused for the same TTL, and no
+longer than the key states they carry.
 
 `genesis` is found once per boot, before anything is decrypted or published:
 each snapshot's predecessor is followed through the published `snapshot/<pcr0>`

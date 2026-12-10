@@ -29,6 +29,7 @@ const (
 	envInsecureVerifySkipped = "ENCLAVE_INSECURE_VERIFY_SKIPPED"
 	envVerifyClockSource     = "ENCLAVE_VERIFY_CLOCK_SOURCE"
 	envMigrationCooldown     = "ENCLAVE_MIGRATION_COOLDOWN"
+	envMigrationReadTTL      = "ENCLAVE_MIGRATION_READ_TTL"
 
 	// Networking and telemetry.
 	envFQDN             = "ENCLAVE_FQDN"
@@ -160,6 +161,7 @@ type Config struct {
 	IntentRetention       time.Duration
 	IntentWriteTimeout    time.Duration
 	MigrationCooldown     time.Duration
+	MigrationReadTTL      time.Duration
 	ClockSyncInterval     time.Duration
 	LogShipInterval       time.Duration
 	LogRetentionDays      int32
@@ -266,6 +268,9 @@ func LoadConfig() (*Config, error) {
 		}
 
 		cfg.MigrationCooldown = d
+	}
+	if cfg.MigrationReadTTL, err = takeMigrationReadTTL(); err != nil {
+		return nil, err
 	}
 
 	for v := range strings.SplitSeq(takeEnv(envOverrideAllowList), ",") {
@@ -586,6 +591,24 @@ func logRetentionDays() int32 {
 		return defaultLogRetentionDays
 	}
 	return int32(days)
+}
+
+// takeMigrationReadTTL reads ENCLAVE_MIGRATION_READ_TTL; zero would disable caching.
+func takeMigrationReadTTL() (time.Duration, error) {
+	value := takeEnv(envMigrationReadTTL)
+	if value == "" {
+		return migrationReadTTL, nil
+	}
+	ttl, err := time.ParseDuration(value)
+	switch {
+	case err != nil:
+		return 0, fmt.Errorf("invalid %s %q: %w", envMigrationReadTTL, value, err)
+	case ttl <= 0:
+		return 0, fmt.Errorf("%s must be positive", envMigrationReadTTL)
+	case ttl > maxMigrationReadTTL:
+		return 0, fmt.Errorf("%s must be at most %s", envMigrationReadTTL, maxMigrationReadTTL)
+	}
+	return ttl, nil
 }
 
 // warnUnrecognizedEnclaveEnv logs every ENCLAVE_* variable left in the

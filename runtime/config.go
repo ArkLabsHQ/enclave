@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -456,14 +455,6 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 	slog.Info("env overrides applied", "count", applied, "prefix", prefix)
 
 	return nil
-}
-
-func (c *Config) String() string {
-	b, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return "failed to marshal config"
-	}
-	return string(b)
 }
 
 // genesisImage reports whether this image starts a deployment. It is measured,

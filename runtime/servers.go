@@ -234,7 +234,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 	info := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		migrationStatus, err := migrator.MigrationStatus(r.Context())
+		migrationStatus, err := migrator.ServedMigrationStatus(r.Context())
 		if err != nil {
 			http.Error(w, fmt.Sprintf("failed to get migration status: %v", err),
 				migrationHTTPStatus(err))

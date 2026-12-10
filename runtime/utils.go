@@ -106,9 +106,9 @@ func forEachObjectVersion(
 }
 
 // readLockedVersion returns one exact version's body if it is a single-part
-// upload retained under compliance mode for the configured period. Any other
-// version reports false and is logged as what; a failed read, or a version whose
-// lock S3 declines to report, is an error wrapping storeErr.
+// upload retained under compliance mode for the configured period. A version
+// S3 answers for and that falls short reports false and is logged as what; a
+// failed read, or a lock S3 will not disclose, is an error wrapping storeErr.
 func readLockedVersion(
 	ctx context.Context,
 	s3api S3API,
@@ -118,6 +118,18 @@ func readLockedVersion(
 	storeErr error,
 	what string,
 ) ([]byte, bool, error) {
+	lock, locked, err := readObjectRetention(ctx, s3api, bucket, key, versionID, storeErr, what)
+	if err != nil {
+		return nil, false, err
+	}
+	if !locked {
+		slog.Warn("ignoring "+what+" that carries no Object Lock",
+			"key", key, "version", versionID)
+		return nil, false, nil
+	}
+	if !compliesWithObjectLock(what, key, versionID, publishedAt, lock, retention, writeBudget) {
+		return nil, false, nil
+	}
 	out, err := s3api.GetObject(ctx, &s3.GetObjectInput{
 		Bucket:     aws.String(bucket),
 		Key:        aws.String(key),
@@ -136,17 +148,6 @@ func readLockedVersion(
 		slog.Warn("ignoring multipart "+what, "key", key, "version", versionID)
 		return nil, false, nil
 	}
-	// S3 omits the lock headers unless the reader holds s3:GetObjectRetention, so an
-	// empty mode is no answer rather than proof that the version is unretained.
-	if out.ObjectLockMode == "" {
-		return nil, false, fmt.Errorf(
-			"%w: %s %q version %q reports no Object Lock, so its retention cannot be checked",
-			storeErr, what, key, versionID,
-		)
-	}
-	if !compliesWithObjectLock(what, key, versionID, publishedAt, out, retention, writeBudget) {
-		return nil, false, nil
-	}
 	body, err := io.ReadAll(out.Body)
 	if err != nil {
 		return nil, false, fmt.Errorf(
@@ -162,16 +163,16 @@ func readLockedVersion(
 func compliesWithObjectLock(
 	what, key, versionID string,
 	publishedAt time.Time,
-	out *s3.GetObjectOutput,
+	lock s3types.ObjectLockRetention,
 	retention, writeBudget time.Duration,
 ) bool {
-	if out.ObjectLockMode != s3types.ObjectLockModeCompliance {
+	if lock.Mode != s3types.ObjectLockRetentionModeCompliance {
 		slog.Warn("ignoring "+what+" that is not retained under compliance mode",
-			"key", key, "version", versionID, "mode", string(out.ObjectLockMode))
+			"key", key, "version", versionID, "mode", string(lock.Mode))
 		return false
 	}
 
-	retainUntil := aws.ToTime(out.ObjectLockRetainUntilDate)
+	retainUntil := aws.ToTime(lock.RetainUntilDate)
 	minimum := retention - writeBudget
 	if retainUntil.IsZero() || retainUntil.Before(publishedAt.Add(minimum)) {
 		slog.Warn("ignoring "+what+" retained for less than the configured period",
@@ -180,4 +181,35 @@ func compliesWithObjectLock(
 		return false
 	}
 	return true
+}
+
+// readObjectRetention asks S3 for one version's retention. GetObject serves the
+// object with its lock fields simply absent when the reader lacks
+// s3:GetObjectRetention, so the retention is asked for on its own: only S3's
+// answer for an unlocked version reports false, and a refusal is an error.
+func readObjectRetention(
+	ctx context.Context,
+	s3api S3API,
+	bucket, key, versionID string,
+	storeErr error,
+	what string,
+) (s3types.ObjectLockRetention, bool, error) {
+	none := s3types.ObjectLockRetention{}
+	out, err := s3api.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String(key),
+		VersionId: aws.String(versionID),
+	})
+	if isUnlockedObject(err) {
+		return none, false, nil
+	}
+	if err != nil {
+		return none, false, fmt.Errorf(
+			"%w: get retention of %s %q version %q: %w", storeErr, what, key, versionID, err,
+		)
+	}
+	if out.Retention == nil {
+		return none, false, nil
+	}
+	return *out.Retention, true, nil
 }

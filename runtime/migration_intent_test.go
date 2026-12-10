@@ -356,6 +356,11 @@ func TestMigrationIntentIgnoresVersionsWithoutComplianceRetention(t *testing.T) 
 			retainUntil: published.Add(prodRetention),
 		},
 		{
+			name:        "no lock at all",
+			lockMode:    "",
+			retainUntil: published.Add(prodRetention),
+		},
+		{
 			name:     "no retain-until date",
 			lockMode: s3types.ObjectLockModeCompliance,
 		},
@@ -382,29 +387,28 @@ func TestMigrationIntentIgnoresVersionsWithoutComplianceRetention(t *testing.T) 
 	}
 }
 
-// S3 reports no lock at all when the reader lacks s3:GetObjectRetention, so a
-// host could otherwise hide an abort and leave the target it cancelled in force.
-// A lock the log cannot read has to stop it instead.
+// A host can deny s3:GetObjectRetention for one key without hiding the object,
+// so an abort's lock becomes unreadable while the records around it stay intact.
+// Skipping it would leave the target it cancelled in force, with its original
+// cooldown already elapsed, so an unreadable lock has to stop the read instead.
 func TestMigrationIntentRefusesAnAbortWhoseLockIsUnreadable(t *testing.T) {
 	cancelled, next := strings.Repeat("cd", 48), strings.Repeat("ce", 48)
 	published := time.Now().Add(-time.Hour)
 	fx := newMigrationIntentFixture(t)
-	seed := func(
-		sequence uint64,
-		action, target string,
-		lockMode s3types.ObjectLockMode,
-		retainUntil time.Time,
-	) {
+	seed := func(sequence uint64, action, target string) {
 		fx.s3.putRawObjectLockedAt(
 			migrationIntentObjectKey(fx.source, sequence),
 			fx.object(t, sequence, action, target, migrationIntentTestBucket, fx.pcr0),
-			published, lockMode, retainUntil,
+			published, s3types.ObjectLockModeCompliance, published.Add(prodRetention),
 		)
 	}
-	compliance := s3types.ObjectLockModeCompliance
-	seed(1, migrationIntentRequested, cancelled, compliance, published.Add(prodRetention))
-	seed(2, migrationIntentAborted, cancelled, "", time.Time{})
-	seed(3, migrationIntentRequested, next, compliance, published.Add(prodRetention))
+	seed(1, migrationIntentRequested, cancelled)
+	seed(2, migrationIntentAborted, cancelled)
+	seed(3, migrationIntentRequested, next)
+	// Every record is locked; only the abort's retention may not be read.
+	fx.s3.retentionDeniedKeys = map[string]bool{
+		migrationIntentObjectKey(fx.source, 2): true,
+	}
 
 	head, err := fx.log.Head(context.Background(), fx.source)
 
@@ -419,11 +423,10 @@ func TestMigrationIntentListRecordsServesLockedRecordsUnverified(t *testing.T) {
 	requested, err := fx.log.Request(ctx, fx.source, target)
 	require.NoError(t, err)
 	stored := fx.s3.objects[migrationIntentObjectKey(fx.source, requested.Sequence)][0]
-	// A version S3 reports as bypassable is not a record.
-	unretained := time.Now()
+	// An unlocked version is not a record.
 	fx.s3.putRawObjectLockedAt(migrationIntentObjectKey(fx.source, 2),
 		fx.object(t, 2, migrationIntentAborted, target, fx.log.bucket, fx.pcr0),
-		unretained, s3types.ObjectLockModeGovernance, unretained.Add(prodRetention))
+		time.Now(), "", time.Time{})
 	// A locked record another enclave attested is served as stored; verifiers
 	// reject it, as the runtime does.
 	forged := fx.object(t, 3, migrationIntentAborted, target, fx.log.bucket,
@@ -1193,13 +1196,23 @@ func TestMigrationIntentRetentionBoundary(t *testing.T) {
 				{"longer", aws.Time(published.Add(retention + time.Second)), true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					out := &s3.GetObjectOutput{
-						ObjectLockMode:            s3types.ObjectLockModeCompliance,
-						ObjectLockRetainUntilDate: tc.deadline,
+					lock := s3types.ObjectLockRetention{
+						Mode:            s3types.ObjectLockRetentionModeCompliance,
+						RetainUntilDate: tc.deadline,
 					}
-					require.Equal(t, tc.want,
-						compliesWithObjectLock("migration intent", "key", "version", published, out,
-							retention, log.writeTimeout()))
+					require.Equal(
+						t,
+						tc.want,
+						compliesWithObjectLock(
+							"migration intent",
+							"key",
+							"version",
+							published,
+							lock,
+							retention,
+							log.writeTimeout(),
+						),
+					)
 				})
 			}
 		})

@@ -683,6 +683,10 @@ type fakeS3 struct {
 	// getErrVersions simulates GetObject failures for specific versions.
 	getErrVersions map[string]error
 
+	// retentionDeniedKeys simulates a bucket policy that withholds
+	// s3:GetObjectRetention for one key, which S3 answers without hiding the object.
+	retentionDeniedKeys map[string]bool
+
 	// versioned gives DeleteObject without a VersionId AWS's versioned-bucket
 	// behaviour: it stacks a delete marker, even over a compliance-locked version.
 	versioned bool
@@ -788,6 +792,13 @@ func conditionalRequestConflict() error {
 	}
 }
 
+func unlockedObjectError() error {
+	return &smithy.GenericAPIError{
+		Code:    "NoSuchObjectLockConfiguration",
+		Message: "The specified object does not have a ObjectLock configuration",
+	}
+}
+
 func (f *fakeS3) GetObject(
 	ctx context.Context,
 	in *s3.GetObjectInput,
@@ -827,6 +838,46 @@ func (f *fakeS3) GetObject(
 			}
 			return out, nil
 		}
+	}
+	return nil, &s3types.NoSuchKey{}
+}
+
+func (f *fakeS3) GetObjectRetention(
+	ctx context.Context,
+	in *s3.GetObjectRetentionInput,
+	_ ...func(*s3.Options),
+) (*s3.GetObjectRetentionOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := aws.ToString(in.Key)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.retentionDeniedKeys[key] {
+		return nil, &smithy.GenericAPIError{
+			Code:    "AccessDenied",
+			Message: "not authorized to perform: s3:GetObjectRetention",
+		}
+	}
+	objects := f.objects[key]
+	for i := len(objects) - 1; i >= 0; i-- {
+		if in.VersionId != nil && objects[i].id != aws.ToString(in.VersionId) {
+			continue
+		}
+		if objects[i].deleteMarker {
+			return nil, &s3types.NoSuchKey{}
+		}
+		// S3 reports no lock configuration rather than an empty one.
+		if objects[i].lockMode == "" {
+			return nil, unlockedObjectError()
+		}
+		retention := &s3types.ObjectLockRetention{
+			Mode: s3types.ObjectLockRetentionMode(objects[i].lockMode),
+		}
+		if !objects[i].retainUntil.IsZero() {
+			retention.RetainUntilDate = aws.Time(objects[i].retainUntil)
+		}
+		return &s3.GetObjectRetentionOutput{Retention: retention}, nil
 	}
 	return nil, &s3types.NoSuchKey{}
 }

@@ -157,13 +157,20 @@ func (s Snapshot) marshalObject(cfg *Config, originReceipt string) ([]byte, erro
 
 // readSnapshot returns the earliest verified version, or nil only for an absent
 // key. Object Lock protects versions; newer writes and delete markers can hide
-// them. Invalid or unreadable state must not be mistaken for a fresh genesis.
+// them. Invalid or unreadable state must not be mistaken for a fresh genesis,
+// and a version that cannot be read fails the scan when it is no newer than the
+// one adopted: skipping it would let a later version stand in for the earliest.
+// A newer unreadable version is ignored, so junk cannot block a boot.
 func readSnapshot(
 	ctx context.Context, cfg *Config, s3api S3API, nsm NSM, bucket, pcr0 string,
 ) (*Snapshot, error) {
 	key := snapshotObjectKey(pcr0)
 	var earliest *Snapshot
 	var earliestAt time.Time
+	// The oldest version that could not be read, and why. One newer than the
+	// snapshot adopted cannot displace it; one older might have been it.
+	var unreadableAt time.Time
+	var unreadableErr error
 	ambiguous := false
 	versions := 0
 	err := forEachObjectVersion(ctx, s3api, bucket, key, errSnapshotStoreUnavailable,
@@ -182,6 +189,10 @@ func readSnapshot(
 			if err != nil {
 				slog.Warn("ignoring unreadable snapshot",
 					"key", key, "version", versionID, "error", err)
+				switch {
+				case unreadableAt.IsZero(), publishedAt.Before(unreadableAt):
+					unreadableAt, unreadableErr = publishedAt, err
+				}
 				return false, nil
 			}
 			if !ok {
@@ -206,6 +217,11 @@ func readSnapshot(
 	}
 	if earliest == nil && versions > 0 {
 		return nil, fmt.Errorf("%w: %s has %d versions", errSnapshotUnverifiable, key, versions)
+	}
+	// A version at or before the one adopted may have been the earliest, and
+	// adopting a later generation's state would let its reader be chosen for us.
+	if earliest != nil && !unreadableAt.IsZero() && !unreadableAt.After(earliestAt) {
+		return nil, unreadableErr
 	}
 	if ambiguous {
 		return nil, fmt.Errorf(

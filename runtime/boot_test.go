@@ -705,12 +705,13 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 	bootAt := time.Now()
 
 	type intentSeed struct {
-		source   []byte
-		action   string
-		target   string
-		sequence uint64
-		at       time.Time
-		weaken   func(*fakeS3Object)
+		source        []byte
+		action        string
+		target        string
+		sequence      uint64
+		at            time.Time
+		weaken        func(*fakeS3Object)
+		denyRetention bool
 	}
 	// finalised is a request and, a minute later, the record that finalises it. A
 	// finalised seed carries the handoff under test.
@@ -776,11 +777,18 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 					t, s3f, signer, seed.source, seed.action, seed.target, seed.sequence, seed.at,
 				)
 			}
+			intentKey := migrationIntentObjectKey(
+				hex.EncodeToString(seed.source), seed.sequence,
+			)
 			if seed.weaken != nil {
-				objects := s3f.objects[migrationIntentObjectKey(
-					hex.EncodeToString(seed.source), seed.sequence,
-				)]
+				objects := s3f.objects[intentKey]
 				seed.weaken(&objects[len(objects)-1])
+			}
+			if seed.denyRetention {
+				if s3f.retentionDeniedKeys == nil {
+					s3f.retentionDeniedKeys = map[string]bool{}
+				}
+				s3f.retentionDeniedKeys[intentKey] = true
 			}
 		}
 		cfg := stateOriginTestConfig()
@@ -932,19 +940,25 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 	}
 
 	// Keep the predecessor and signed intents valid; only one record's S3 Object
-	// Lock metadata changes. A record S3 reports as unprotected must not authorize
-	// adoption: without the request nothing stands, without the handoff it is not
-	// finalised. A lock S3 reports nothing about stops the boot instead, since a
-	// reader denied s3:GetObjectRetention cannot tell it from an unprotected one.
+	// Lock posture changes. An unprotected record must not authorize adoption:
+	// without the request nothing stands, without the handoff it is not finalised.
+	// A lock S3 refuses to report stops the boot instead, since a reader denied
+	// s3:GetObjectRetention learns nothing about the record it cannot check.
 	for _, tc := range []struct {
 		name    string
 		weaken  func(*fakeS3Object)
+		deny    bool
 		wantErr string
 	}{
 		{
-			name:    "no lock reported",
+			name:    "no lock at all",
 			weaken:  func(o *fakeS3Object) { o.lockMode = "" },
-			wantErr: "reports no Object Lock",
+			wantErr: "holds no handoff",
+		},
+		{
+			name:    "a lock S3 refuses to report",
+			deny:    true,
+			wantErr: "get retention of",
 		},
 		{
 			name: "governance instead of compliance",
@@ -973,6 +987,7 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 			t.Run("refuses "+record+" with "+tc.name, func(t *testing.T) {
 				a := valid()
 				a.intents[i].weaken = tc.weaken
+				a.intents[i].denyRetention = tc.deny
 				out := adopt(t, a)
 				require.ErrorContains(t, out.err, tc.wantErr)
 				refused(t, out)
@@ -1906,6 +1921,25 @@ func TestSnapshotUnreadableVersionDoesNotBlockBoot(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, genuine.kmsKeyID, state.kmsKeyID)
+}
+
+// A version older than the one that verifies may have been the earliest, so the
+// host could otherwise cut one fetch and choose which generation is adopted.
+func TestSnapshotUnreadableEarlierVersionBlocksBoot(t *testing.T) {
+	fx := newSnapshotTestFixture(t)
+	base := time.Now().Add(-time.Hour)
+	key := snapshotObjectKey(hex.EncodeToString(snapshotTestOwner))
+	// The unreadable version is published first, the verifying one a minute later.
+	fx.s3f.putRawObjectAt(key, []byte("unreadable"), base)
+	hidden := fx.s3f.objects[key][0].id
+	later := testGenerationSnapshot(snapshotTestOwner, nil, "later-key")
+	fx.seed(t, snapshotTestOwner, fx.body(t, later, nil), base.Add(time.Minute))
+	fx.s3f.getErrVersions = map[string]error{hidden: errors.New("InvalidObjectState")}
+
+	state, err := fx.read(t, snapshotTestOwner)
+
+	require.ErrorIs(t, err, errSnapshotStoreUnavailable)
+	require.Nil(t, state, "a later generation must not stand in for the earliest")
 }
 
 // A peer's equivalent publication is accepted on its own receipts; a different

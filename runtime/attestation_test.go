@@ -8,6 +8,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -68,6 +69,72 @@ func TestAttestationUserData(t *testing.T) {
 			// Clients slice the fixed-width wire format by offset.
 			require.Len(t, got, 79)
 			require.Equal(t, tc.wantHex, hex.EncodeToString(got))
+		})
+	}
+}
+
+// A client that verifies only the attestation must see which generation holds
+// this enclave's state, released or not.
+func TestMigrationStatusNamesItsTarget(t *testing.T) {
+	const (
+		cooldownTag = "636f6f6c646f776e3a" // "cooldown:"
+		pcr0Tag     = "706372303a"         // "pcr0:"
+		noTarget    = "00"
+	)
+	target := [sha512.Size384]byte{0xaa, 47: 0xbb}
+	targetHex := hex.EncodeToString(target[:])
+
+	for _, tc := range []struct {
+		name   string
+		status MigrationStatus
+		want   string
+	}{
+		{
+			name:   "none",
+			status: MigrationStatus{State: migrationStateNone},
+			want:   cooldownTag + "0000000000000000" + pcr0Tag + strings.Repeat(noTarget, 48),
+		},
+		{
+			name: "cooling down names the pending target",
+			status: MigrationStatus{
+				State: migrationStateCoolingDown, TargetPCR0: targetHex,
+				RemainingSeconds: 86400,
+			},
+			want: cooldownTag + "0000000000015180" + pcr0Tag + targetHex,
+		},
+		{
+			name: "eligible names the target with no cooldown left",
+			status: MigrationStatus{
+				State: migrationStateEligible, TargetPCR0: targetHex,
+			},
+			want: cooldownTag + "0000000000000000" + pcr0Tag + targetHex,
+		},
+		{
+			name: "finalised keeps naming the generation it released to",
+			status: MigrationStatus{
+				State: migrationStateFinalised, TargetPCR0: targetHex,
+			},
+			want: cooldownTag + "0000000000000000" + pcr0Tag + targetHex,
+		},
+		{
+			name: "aborted names nothing: no state was released",
+			status: MigrationStatus{
+				State: migrationStateAborted, TargetPCR0: targetHex,
+			},
+			want: cooldownTag + "0000000000000000" + pcr0Tag + strings.Repeat(noTarget, 48),
+		},
+		{
+			name: "ambiguous names nothing: there is no single target",
+			status: MigrationStatus{
+				State: migrationStateAmbiguous, AmbiguousTargets: []string{targetHex},
+			},
+			want: cooldownTag + "0000000000000000" + pcr0Tag + strings.Repeat(noTarget, 48),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.status.Serialize()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, hex.EncodeToString(got))
 		})
 	}
 }

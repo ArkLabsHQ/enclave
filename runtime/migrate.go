@@ -34,7 +34,7 @@ const (
 	maxMigrationReadTTL       = 10 * time.Minute
 	migrationReadCacheEntries = 1024
 	// unknownKeyStateTTL caps reuse of an unknown key state, so a failed read retries soon.
-	unknownKeyStateTTL = 5 * time.Second
+	unknownKeyStateTTL = 30 * time.Second
 )
 
 // migrationAttestationPayload binds an attestation to its state namespace

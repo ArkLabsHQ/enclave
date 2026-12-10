@@ -945,7 +945,7 @@ that a retired generation was retired.
 
 A state is read from KMS when asked for and reused for
 `ENCLAVE_MIGRATION_READ_TTL`, a minute by default; `checked_at` is when it was
-read. An `unknown` state is reused for only five seconds, so a throttled or
+read. An `unknown` state is reused for only thirty seconds, so a throttled or
 failed read is retried soon. Intent logs are reused for the same TTL, and no
 longer than the key states they carry.
 

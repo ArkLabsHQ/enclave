@@ -287,7 +287,7 @@ func resolveInstanceID(ctx context.Context, client imdsMetadataAPI) (string, err
 	}
 	defer func() { _ = out.Content.Close() }()
 
-	raw, err := io.ReadAll(out.Content)
+	raw, err := readBoundedBody(out.Content)
 	if err != nil {
 		return "", fmt.Errorf("read IMDS instance-id response: %w", err)
 	}

@@ -18,6 +18,11 @@ import (
 	"github.com/hf/nsm"
 )
 
+// maxUntrustedBodyBytes caps every small object the runtime buffers from the
+// host's S3 and IMDS: a certificate bundle, a lease document, an instance ID.
+// Each is a few hundred bytes to a few kilobytes, so this leaves ample room.
+const maxUntrustedBodyBytes = 64 << 10
+
 func verifyAttestationUserData(
 	nsm NSM,
 	attestDocB64 string,
@@ -172,4 +177,18 @@ func compliesWithObjectLock(
 		return false
 	}
 	return true
+}
+
+// readBoundedBody buffers a body the host serves, refusing one too long rather
+// than truncating it: nothing has authenticated these bytes yet, so an oversized
+// object must not be allowed to exhaust the enclave's memory first.
+func readBoundedBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxUntrustedBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxUntrustedBodyBytes {
+		return nil, fmt.Errorf("body exceeds %d bytes", maxUntrustedBodyBytes)
+	}
+	return body, nil
 }

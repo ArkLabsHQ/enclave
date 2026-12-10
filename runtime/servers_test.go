@@ -521,7 +521,8 @@ func TestConfigureEnclaveInfoHandlerFailsClosedOnStatusError(t *testing.T) {
 	s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
 
 	require.Equal(t, http.StatusServiceUnavailable, rr.Code)
-	require.Contains(t, rr.Body.String(), statusErr.Error())
+	require.Equal(t, "could not read migration status\n", rr.Body.String(),
+		"the status code is public; the store's error names the deployment")
 }
 
 func assertCORSHeaders(t *testing.T, h http.Header) {

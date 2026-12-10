@@ -63,6 +63,12 @@ func (m *migrationControlMigrator) PreviousPCR0Info(context.Context) (*PreviousP
 	return m.previous, m.previousErr
 }
 
+func (m *migrationControlMigrator) ServedMigrationStatus(
+	ctx context.Context,
+) (*MigrationStatus, error) {
+	return m.MigrationStatus(ctx)
+}
+
 func (m *migrationControlMigrator) MigrationStatus(context.Context) (*MigrationStatus, error) {
 	return m.status, m.statusErr
 }
@@ -383,6 +389,40 @@ func TestConfigureEnclaveInfoHandler(t *testing.T) {
 	var got map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(body, &got))
 	require.NotContains(t, got, "attestation_pubkey")
+}
+
+// The endpoint is unauthenticated, so it must not scan the intent log per request.
+func TestConfigureEnclaveInfoHandlerReusesTheScannedStatus(t *testing.T) {
+	ctx := context.Background()
+	fx := newMigrationIntentFixture(t)
+	m := &migrator{
+		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
+		keyAuditor:   newKeyAuditor(newFakeKMS(), migrationReadTTL),
+		servedStatus: newTTLCache[*MigrationStatus](migrationReadTTL, 1),
+	}
+	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: NewRuntimeState()}
+	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))
+	serve := func(t *testing.T) *MigrationStatus {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
+		require.Equal(t, http.StatusOK, rr.Code)
+		var got RuntimeInfo
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+		return got.Migration
+	}
+	quiet := &MigrationStatus{State: migrationStateNone, SourcePCR0: fx.source}
+
+	require.Equal(t, quiet, serve(t))
+
+	_, err := fx.log.Request(ctx, fx.source, strings.Repeat("cd", 48))
+	require.NoError(t, err)
+
+	require.Equal(t, quiet, serve(t), "a request recorded within the TTL is not served yet")
+	live, err := m.MigrationStatus(ctx)
+	require.NoError(t, err)
+	require.Equal(t, migrationStateCoolingDown, live.State,
+		"the state machine must still read the log uncached")
 }
 
 func TestConfigureEnclaveInfoHandlerReportsInboundHandoff(t *testing.T) {
@@ -773,7 +813,8 @@ func TestRuntimeSpans(t *testing.T) {
 		require.Equal(t, proxy.SpanContext().TraceID(), upstream.SpanContext().TraceID())
 		require.Equal(t, proxy.SpanContext().SpanID(), upstream.Parent().SpanID())
 
-		require.Equal(t,
+		require.Equal(
+			t,
 			"00-"+upstream.SpanContext().TraceID().String()+"-"+
 				upstream.SpanContext().SpanID().String()+"-01",
 			received.Get("Traceparent"),
@@ -1301,9 +1342,16 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	fx.s3.putRawObjectAt(migrationIntentObjectKey(ancestor, 1), ancestorRecord, ancestorPublished)
 
 	m := &migrator{
-		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
-		keyAuditor:  newKeyAuditor(newFakeKMS(), migrationReadTTL),
-		generations: newTTLCache[*MigrationGeneration](migrationReadTTL, migrationReadCacheEntries),
+		cfg:        fx.log.cfg,
+		intent:     fx.log,
+		pcr0:       fx.source,
+		bucket:     fx.log.bucket,
+		keyAuditor: newKeyAuditor(newFakeKMS(), migrationReadTTL),
+		generations: newTTLCache[*MigrationGeneration](
+			migrationReadTTL,
+			migrationReadCacheEntries,
+		),
+		servedStatus: newTTLCache[*MigrationStatus](migrationReadTTL, 1),
 	}
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, ed25519.SeedSize))
 	attData := &AttestationData{}

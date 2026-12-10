@@ -110,6 +110,7 @@ type Migrator interface {
 	SetSnapshot(snapshot Snapshot)
 
 	MigrationStatus(ctx context.Context) (*MigrationStatus, error)
+	ServedMigrationStatus(ctx context.Context) (*MigrationStatus, error)
 	CandidateInfo(ctx context.Context) (*CandidateInfo, error)
 	MigrationIntentBucket() string
 	MigrationGeneration(ctx context.Context, pcr0 string) (*MigrationGeneration, error)
@@ -131,6 +132,9 @@ type migrator struct {
 
 	keyAuditor  *keyAuditor
 	generations *ttlCache[*MigrationGeneration]
+	// servedStatus holds the status this enclave reports on /enclave/v1/info.
+	// One entry: it scans one prefix, its own.
+	servedStatus *ttlCache[*MigrationStatus]
 
 	answeredChallenge string
 	s3                S3API
@@ -172,14 +176,17 @@ func newMigrator(
 		return nil, err
 	}
 	return &migrator{
-		cfg:         cfg,
-		nsm:         nsm,
-		pcr0:        hex.EncodeToString(pcr0),
-		ssm:         ssm,
-		intent:      intent,
-		s3:          s3,
-		bucket:      migrationIntentBucketName,
-		generations: newTTLCache[*MigrationGeneration](migrationReadTTL, migrationReadCacheEntries),
+		cfg:    cfg,
+		nsm:    nsm,
+		pcr0:   hex.EncodeToString(pcr0),
+		ssm:    ssm,
+		intent: intent,
+		s3:     s3,
+		bucket: migrationIntentBucketName,
+		generations: newTTLCache[*MigrationGeneration](
+			migrationReadTTL, migrationReadCacheEntries,
+		),
+		servedStatus: newTTLCache[*MigrationStatus](migrationReadTTL, 1),
 	}, nil
 }
 
@@ -232,6 +239,18 @@ func (m *migrator) CandidateInfo(ctx context.Context) (*CandidateInfo, error) {
 		AwaitingHandoffFrom: head.SourcePCR0,
 		RequestedAt:         &publishedAt,
 	}, nil
+}
+
+// ServedMigrationStatus is the status /enclave/v1/info reports, reused for
+// migrationReadTTL so an unauthenticated flood cannot scan the intent log once
+// per request. The migration state machine reads through MigrationStatus
+// instead: it must not decide a handoff on a stale scan.
+func (m *migrator) ServedMigrationStatus(ctx context.Context) (*MigrationStatus, error) {
+	return m.servedStatus.get(ctx, m.pcr0,
+		func(ctx context.Context) (*MigrationStatus, bool, error) {
+			status, err := m.MigrationStatus(ctx)
+			return status, err == nil, err
+		})
 }
 
 func (m *migrator) MigrationStatus(ctx context.Context) (*MigrationStatus, error) {

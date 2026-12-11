@@ -363,33 +363,10 @@ func (c *Config) validateTelemetryEnv() error {
 	return nil
 }
 
-// appPortConflict names the runtime listener an application port collides with,
-// or "" when nothing owns it. The public proxy forwards decrypted client traffic
-// to this port, so a runtime-owned one answers with the runtime itself, or with
-// the host behind the IMDS forwarder.
-func (c Config) appPortConflict(port uint16) string {
-	switch port {
-	case c.ExtPort:
-		return "the public TLS listener"
-	case c.IntPort:
-		return "the internal API listener"
-	}
-	// A VSOCK ViproxyInAddr ("3:8002") owns no loopback port, so only an IP one counts.
-	host, imdsPort, err := net.SplitHostPort(c.ViproxyInAddr)
-	if err != nil {
-		return ""
-	}
-	if net.ParseIP(host) == nil {
-		return ""
-	}
-	if imdsPort == strconv.FormatUint(uint64(port), 10) {
-		return "the IMDS forwarder to the host"
-	}
-	return ""
-}
-
-// checkAppPort rejects a value the application cannot serve on. The SSM overlay
-// is host-written and unmeasured, so it is checked here and again in Validate.
+// checkAppPort rejects a value the application cannot serve on, or a port a runtime
+// listener owns: the public proxy forwards decrypted client traffic there, so the
+// runtime itself, or the host behind the IMDS forwarder, would answer. The SSM
+// overlay is host-written and unmeasured, so it is checked here and again in Validate.
 func (c Config) checkAppPort(value string) error {
 	invalid := fmt.Errorf("invalid application port %q", value)
 	port, err := strconv.ParseUint(value, 10, 16)
@@ -399,8 +376,28 @@ func (c Config) checkAppPort(value string) error {
 	if port == 0 {
 		return invalid
 	}
-	if conflict := c.appPortConflict(uint16(port)); conflict != "" {
-		return fmt.Errorf("application port %s is %s", value, conflict)
+	switch uint16(port) {
+	case c.ExtPort:
+		return fmt.Errorf("application port %s is the public TLS listener", value)
+	case c.IntPort:
+		return fmt.Errorf("application port %s is the internal API listener", value)
+	}
+	// A VSOCK ViproxyInAddr ("3:8002") owns no loopback port; any other is TCP,
+	// as parseViproxyAddr reads it, ":80" and "localhost:80" included.
+	host, imdsPort, err := net.SplitHostPort(c.ViproxyInAddr)
+	if err != nil {
+		return nil
+	}
+	if _, err := strconv.ParseUint(host, 10, 32); err == nil {
+		return nil
+	}
+	// Read the port as ResolveTCPAddr does, so "080" and "http" are port 80 too.
+	forwarderPort, err := net.LookupPort("tcp", imdsPort)
+	if err != nil {
+		return nil
+	}
+	if uint64(forwarderPort) == port {
+		return fmt.Errorf("application port %s is the IMDS forwarder to the host", value)
 	}
 	return nil
 }

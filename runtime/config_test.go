@@ -261,6 +261,37 @@ func TestConfigValidate(t *testing.T) {
 			wantErr: "is the public TLS listener",
 		},
 		{
+			// The forwarder reads ":80" as TCP on every interface, loopback included.
+			name: "application port is an all-interfaces IMDS forwarder",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = ":80", "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			name: "application port is a localhost IMDS forwarder",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = "localhost:80", "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			// The forwarder binds port 80 for "080" too.
+			name: "application port is an IMDS forwarder port with a leading zero",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = "127.0.0.1:080", "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			// And for the service name "http".
+			name: "application port is an IMDS forwarder port named by service",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = "127.0.0.1:http", "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
 			// A VSOCK forwarder owns no loopback port.
 			name: "application port matching a VSOCK forwarder port is fine",
 			mutate: func(c *Config) {

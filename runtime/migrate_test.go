@@ -1100,6 +1100,29 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 		require.Equal(t, migrationStateAborted, status.State)
 	})
 
+	t.Run("an abort replacing an earlier one is not hidden by the cache", func(t *testing.T) {
+		m, ssmf, session := setup(t)
+		m.ssm = NewSSMTTLCache(m.ssm, time.Minute) // as production wraps it
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		answer(t, m, session, newPCR0)
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		// The abort still names an earlier candidate on the eligible round's first
+		// read, and names this target by the re-read before the commit.
+		earlierTarget := strings.Repeat("ef", 48)
+		ssmf.getSeq = map[string][]string{
+			m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse): {
+				earlierTarget, newPCR0,
+			},
+		}
+
+		require.ErrorIs(t,
+			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
+		)
+		require.Zero(t, released(m), "a cached abort must not let the handoff release")
+	})
+
 	t.Run("a candidate answering is the whole trigger", func(t *testing.T) {
 		m, _, session := setup(t)
 

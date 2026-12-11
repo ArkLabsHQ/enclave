@@ -608,7 +608,8 @@ func (m *migrator) mayAbortMigration(
 // only reads: recording an abort is the lease holder's, in mayAbortMigration.
 func (m *migrator) abortedTarget(ctx context.Context, targets ...string) (string, error) {
 	abortParam := m.cfg.migrationResponseParam(m.pcr0, migrationAbortResponse)
-	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam)
+	// Uncached: a cached earlier abort would hide one written during the handoff.
+	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam, WithoutCache())
 	if err != nil {
 		return "", fmt.Errorf("read migration abort: %w", err)
 	}

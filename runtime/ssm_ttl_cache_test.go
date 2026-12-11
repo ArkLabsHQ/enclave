@@ -122,6 +122,20 @@ func TestSSMTTLCacheMustGetWithDecryptionBypassesCache(t *testing.T) {
 	require.Len(t, fake.calls, 3)
 }
 
+func TestSSMTTLCacheMustGetWithoutCacheSeesAnExternalWrite(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeSSM{params: map[string]string{"/key": "one"}}
+	ssm := NewSSMTTLCache(NewSSM(fake), time.Hour)
+
+	_, err := ssm.MustGet(ctx, "/key")
+	require.NoError(t, err)
+	fake.params["/key"] = "two" // written past the cache, as an operator would
+
+	got, err := ssm.MustGet(ctx, "/key", WithoutCache())
+	require.NoError(t, err)
+	require.Equal(t, "two", got)
+}
+
 func TestSSMTTLCacheSetInvalidatesCache(t *testing.T) {
 	ctx := context.Background()
 	fake := &fakeSSM{params: map[string]string{"/key": "one"}}

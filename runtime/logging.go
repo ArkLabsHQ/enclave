@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	otellog "go.opentelemetry.io/otel/log"
@@ -30,6 +31,11 @@ func (h *slogHandler) Enabled(_ context.Context, level slog.Level) bool {
 }
 
 func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
+	// NLB TCP health checks connect and close; net/http logs each one.
+	if strings.HasPrefix(r.Message, "http: TLS handshake error") &&
+		strings.HasSuffix(r.Message, ": EOF") {
+		return nil
+	}
 	_ = h.stderr.Handle(ctx, r)
 	if h.otlp == nil {
 		return nil

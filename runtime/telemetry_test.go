@@ -48,7 +48,7 @@ func TestTimedKeepsAClientWithoutATransportUsable(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(up.Close)
-	telemetry := NewTelemetry(testCfg, testAWS(t, newFakeCloudWatchLogs(), up.URL))
+	telemetry := NewTelemetry(testCfg, nil)
 
 	timed := telemetry.timed(otlpEndpointLogs, otlpClient{base: up.URL, client: &http.Client{}})
 

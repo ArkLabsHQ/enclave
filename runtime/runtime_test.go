@@ -104,19 +104,19 @@ func TestAppEnv(t *testing.T) {
 			},
 		},
 		{
-			name: "SSM telemetry names override baked names without an allowlist",
+			name: "SSM cannot rename the telemetry variables",
 			config: map[string]string{
 				envOtelEndpointEnv: "BAKED_ENDPOINT", envOtelTokenEnv: "BAKED_TOKEN",
 			},
+			parent: map[string]string{"HTTPS_PROXY": "https://baked.example.com"},
 			overrides: map[string]string{
-				envOtelEndpointEnv: "APP_OTEL_ENDPOINT", envOtelTokenEnv: "APP_OTEL_TOKEN",
+				envOtelEndpointEnv: "HTTPS_PROXY", envOtelTokenEnv: "APP_INSECURE",
 			},
 			want: map[string]string{
-				"APP_OTEL_ENDPOINT": "http://127.0.0.1:8080", "APP_OTEL_TOKEN": "runtime-token",
+				"BAKED_ENDPOINT": "http://127.0.0.1:8080", "BAKED_TOKEN": "runtime-token",
+				"HTTPS_PROXY": "https://baked.example.com",
 			},
-			absent: []string{
-				"BAKED_ENDPOINT", "BAKED_TOKEN",
-			},
+			absent: []string{"APP_INSECURE"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -435,8 +435,9 @@ func verifyInheritedSecret(m InheritSecretMetadata, plaintext string) (string, e
 		entryByCommitment[commitment] = ""
 	}
 	for i, value := range values {
-		// An entry may carry a cutoff after a colon, "<secret>:<unix-ts>"; it is
-		// pinned with the secret, and the entry is delivered whole.
+		// An entry may carry a cutoff after a colon, "<secret>:<unix-ts>". The
+		// cutoff is part of the commitment matched below, so editing it matches
+		// no pin; a matched entry reaches the app whole, cutoff included.
 		secret, cutoff, _ := strings.Cut(value, ":")
 		secretBytes, err := hex.DecodeString(secret)
 		if err != nil || len(secretBytes) == 0 {

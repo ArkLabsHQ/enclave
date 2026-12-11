@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -399,6 +398,9 @@ func validateNamespaceName(name, value string, multiSegment bool) error {
 	return nil
 }
 
+// ApplySSMOverlay applies the host's SSM parameters. The OTLP variable names
+// are deliberately not among the keys it accepts: naming a child variable there
+// also deletes whatever the measured image baked under that name.
 func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 	prefix := c.envOverlayPrefix()
 
@@ -438,10 +440,6 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 			c.ACMEEmail = p.Value
 		case envACMECA:
 			c.ACMECA = p.Value
-		case envOtelEndpointEnv:
-			c.OtelEndpointEnv = p.Value
-		case envOtelTokenEnv:
-			c.OtelTokenEnv = p.Value
 		// key is not an overridable env var, check if overriding is allowed by the app
 		default:
 			if _, allowed := c.OverrideAllowList[key]; !allowed {
@@ -454,20 +452,9 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 		applied++
 	}
 
-	if err := c.validateTelemetryEnv(); err != nil {
-		return err
-	}
 	slog.Info("env overrides applied", "count", applied, "prefix", prefix)
 
 	return nil
-}
-
-func (c *Config) String() string {
-	b, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return "failed to marshal config"
-	}
-	return string(b)
 }
 
 // genesisImage reports whether this image starts a deployment. It is measured,

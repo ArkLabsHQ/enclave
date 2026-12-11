@@ -606,12 +606,16 @@ func TestApplySSMOverlay(t *testing.T) {
 		require.Equal(t, testCfg.AppPort, cfg.AppPort)
 	})
 
-	t.Run("rejects colliding telemetry names", func(t *testing.T) {
+	t.Run("ignores the telemetry variable names", func(t *testing.T) {
 		cfg := testConfig()
 		err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
-			path(envOtelTokenEnv): cfg.OtelEndpointEnv,
+			path(envOtelEndpointEnv): "HTTPS_PROXY",
+			path(envOtelTokenEnv):    "APP_INSECURE",
 		}))
-		require.ErrorContains(t, err, "must use different names")
+		require.NoError(t, err)
+		require.Equal(t, testConfig().OtelEndpointEnv, cfg.OtelEndpointEnv)
+		require.Equal(t, testConfig().OtelTokenEnv, cfg.OtelTokenEnv)
+		require.Empty(t, cfg.ChildEnv)
 	})
 
 	t.Run("skips empty and nested keys", func(t *testing.T) {

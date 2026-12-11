@@ -410,3 +410,9 @@ func isNoSuchKey(err error) bool {
 	}
 	return false
 }
+
+// isUnlockedObject reports S3's answer for a version that carries no retention,
+// which is how an unlocked version differs from one the reader may not ask about.
+func isUnlockedObject(err error) bool {
+	return s3ErrorCode(err) == "NoSuchObjectLockConfiguration"
+}

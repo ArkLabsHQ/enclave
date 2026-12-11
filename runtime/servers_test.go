@@ -29,6 +29,7 @@ import (
 
 	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/ArkLabsHQ/enclave/internal/signing"
+	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/hf/nsm/request"
 	"github.com/hf/nsm/response"
 	"github.com/stretchr/testify/require"
@@ -55,6 +56,10 @@ func (m *migrationControlMigrator) RunPredecessorHandoff(
 func (m *migrationControlMigrator) AwaitCandidateHandoff(context.Context) error { return nil }
 
 func (m *migrationControlMigrator) SetSnapshot(Snapshot) {}
+
+func (m *migrationControlMigrator) GenesisInfo(context.Context) *GenesisInfo { return nil }
+
+func (m *migrationControlMigrator) CurrentPCR0() string { return "" }
 
 func (m *migrationControlMigrator) PreviousPCR0Info(context.Context) (*PreviousPCR0Info, error) {
 	return m.previous, m.previousErr
@@ -309,28 +314,27 @@ func TestAttestationHandler(t *testing.T) {
 }
 
 func TestConfigureEnclaveInfoHandler(t *testing.T) {
-	ctx := context.Background()
 	ssm := NewSSM(&fakeSSM{})
 	rt := NewRuntimeState()
 	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: rt}
 	nsm := &nsmW{nsm: newFakeNSM(t).withPCRs(map[uint][]byte{
 		0: bytes.Repeat([]byte{0xab}, 48),
 	})}
-	migrator, err := NewMigrator(testCfg, nsm, ssm, newFakeS3(), migrationIntentTestBucket)
+	migrator, err := NewMigrator(
+		testCfg, nsm, ssm, newFakeS3(), newFakeKMS(), migrationIntentTestBucket,
+	)
 	require.NoError(t, err)
 	migrator.SetSnapshot(Snapshot{
 		predecessorPCR0: "previous", transitionReceipt: "attestation",
 	})
 
-	ancestry := &stubAncestry{snap: &AncestryInfo{
-		Generations: []AncestorGeneration{{
-			PCR0:  strings.Repeat("cd", 48),
-			KeyID: "key-1",
-			State: keyStateDeleted,
-		}},
-		Complete:  true,
-		CheckedAt: &ancestryTestCheckedAt,
-	}}
+	wantGenesis := &GenesisInfo{
+		PCR0: strings.Repeat("cd", 48),
+		Key: migration.KMSKeyStatus{
+			ID: "genesis-key", State: keyStateDeleted,
+			CheckedAt: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC),
+		},
+	}
 
 	require.NoError(t, s.ConfigureEnclaveInfoHandler(migrator))
 
@@ -341,11 +345,12 @@ func TestConfigureEnclaveInfoHandler(t *testing.T) {
 		require.Equal(t, http.StatusOK, rr.Code)
 		return rr.Body.Bytes()
 	}
-	want := func(t *testing.T, status string, ancestryInfo *AncestryInfo) string {
+	want := func(t *testing.T, status string, genesis *GenesisInfo) string {
 		t.Helper()
 		body, err := json.Marshal(RuntimeInfo{
 			Version:                  Version,
 			Status:                   status,
+			CurrentPCR0:              strings.Repeat("ab", 48),
 			PreviousPCR0:             "previous",
 			PreviousPCR0Attestation:  "attestation",
 			MigrationCooldownSeconds: int(testCfg.MigrationCooldown.Seconds()),
@@ -355,23 +360,26 @@ func TestConfigureEnclaveInfoHandler(t *testing.T) {
 			},
 			UpstreamApp:  rt.UpstreamAppInfo(),
 			KMSKeyLocked: testCfg.KMSLocked,
-			Ancestry:     ancestryInfo,
+			Genesis:      genesis,
 		})
 		require.NoError(t, err)
 		return string(body)
 	}
 
-	// Candidates have no lineage to audit.
+	// Genesis is unknown until boot has found it.
 	require.JSONEq(t, want(t, runtimeStatusCandidate, nil), string(serve(t)))
 
 	rt.NotifyStarting()
-	s.SetAncestry(ctx, ancestry)
-	require.True(t, ancestry.started, "setting the audit must start its refresh lifecycle")
-	require.JSONEq(t, want(t, runtimeStatusStarting, ancestry.snap), string(serve(t)))
+	migrator.SetSnapshot(Snapshot{
+		predecessorPCR0: "previous", transitionReceipt: "attestation",
+		genesisPCR0: wantGenesis.PCR0, genesisKMSKeyID: wantGenesis.Key.ID,
+	})
+	genesisInfoOf(migrator).store(wantGenesis.PCR0, wantGenesis, migrationReadTTL)
+	require.JSONEq(t, want(t, runtimeStatusStarting, wantGenesis), string(serve(t)))
 
 	rt.NotifyReady()
 	body := serve(t)
-	require.JSONEq(t, want(t, runtimeStatusReady, ancestry.snap), string(body))
+	require.JSONEq(t, want(t, runtimeStatusReady, wantGenesis), string(body))
 
 	var got map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(body, &got))
@@ -420,81 +428,26 @@ func TestConfigureEnclaveInfoHandlerReportsInboundHandoff(t *testing.T) {
 	require.Nil(t, got.Candidate, "only a candidate reports an inbound handoff")
 }
 
-var ancestryTestCheckedAt = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
-
-type stubAncestry struct {
-	snap    *AncestryInfo
-	started bool
-}
-
-func (s *stubAncestry) Start(context.Context) { s.started = true }
-
-func (s *stubAncestry) Snapshot() *AncestryInfo { return s.snap }
-
-// A caller that wires no audit must get no audit block, rather than an empty one
-// that reads as "every ancestor key is accounted for".
-func TestConfigureEnclaveInfoHandlerOmitsAncestryWhenUnset(t *testing.T) {
-	s, migrator := enclaveInfoTestServer(t)
-	require.NoError(t, s.ConfigureEnclaveInfoHandler(migrator))
-
-	rr := httptest.NewRecorder()
-	s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
-
-	require.Equal(t, http.StatusOK, rr.Code)
-	require.NotContains(t, rr.Body.String(), "ancestry")
-}
-
-// A blind audit must still serve.
-func TestConfigureEnclaveInfoHandlerServesUnknownAncestry(t *testing.T) {
-	s, migrator := enclaveInfoTestServer(t)
-	ancestry := &stubAncestry{snap: &AncestryInfo{
-		Generations: []AncestorGeneration{{
-			PCR0:  strings.Repeat("cd", 48),
-			KeyID: "key-1",
-			State: keyStateUnknown,
-		}},
-		CheckedAt: &ancestryTestCheckedAt,
-	}}
-	require.NoError(t, s.ConfigureEnclaveInfoHandler(migrator))
-	s.SetAncestry(context.Background(), ancestry)
-
-	rr := httptest.NewRecorder()
-	s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
-
-	require.Equal(t, http.StatusOK, rr.Code)
-	require.Contains(t, rr.Body.String(), `"state":"unknown"`)
-	require.NotContains(t, rr.Body.String(), keyStateDeleted)
-}
-
-// A KMS that answers nothing must cost the endpoint nothing.
-func TestConfigureEnclaveInfoHandlerSurvivesABlindAudit(t *testing.T) {
-	s, migrator := enclaveInfoTestServer(t)
+// A KMS that answers nothing must cost the endpoint nothing, and is asked again soon.
+func TestConfigureEnclaveInfoHandlerServesUnknownGenesisKey(t *testing.T) {
 	kms := newFakeKMS()
 	kms.describeErr = errors.New("kms unreachable")
-	p0, p1, p2 := ancestryPCR0(1), ancestryPCR0(2), ancestryPCR0(3)
-	fx := newAncestryFixture(
-		t, testSnapshot(p2, "key-2", p1, "key-1"), &kmsW{cfg: testCfg, kms: kms},
-	)
-	fx.publish(t, testSnapshot(p1, "key-1", p0, "key-0"))
-	fx.publish(t, testSnapshot(p0, "key-0", "", ""))
-	ancestry := fx.a
-	ancestry.refresh(context.Background())
+	s, m := enclaveInfoTestServer(t, kms)
+	m.SetSnapshot(Snapshot{genesisPCR0: strings.Repeat("cd", 48), genesisKMSKeyID: "genesis-key"})
+	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))
 
-	require.NoError(t, s.ConfigureEnclaveInfoHandler(migrator))
-	s.SetAncestry(context.Background(), ancestry)
 	rr := httptest.NewRecorder()
 	s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	var got RuntimeInfo
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
-	require.Len(t, got.Ancestry.Generations, 2)
-	for _, gen := range got.Ancestry.Generations {
-		require.Equal(t, keyStateUnknown, gen.State)
-	}
+	require.Equal(t, keyStateUnknown, got.Genesis.Key.State)
+	expires := genesisInfoOf(m).entries[strings.Repeat("cd", 48)].expires
+	require.WithinDuration(t, time.Now().Add(unknownKeyStateTTL), expires, time.Second)
 }
 
-func enclaveInfoTestServer(t *testing.T) (*servers, Migrator) {
+func enclaveInfoTestServer(t *testing.T, kms KMSAPI) (*servers, Migrator) {
 	t.Helper()
 
 	s := &servers{
@@ -506,7 +459,7 @@ func enclaveInfoTestServer(t *testing.T) (*servers, Migrator) {
 		0: bytes.Repeat([]byte{0xab}, 48),
 	})}
 	migrator, err := NewMigrator(
-		testCfg, nsm, NewSSM(&fakeSSM{}), newFakeS3(), migrationIntentTestBucket,
+		testCfg, nsm, NewSSM(&fakeSSM{}), newFakeS3(), kms, migrationIntentTestBucket,
 	)
 	require.NoError(t, err)
 	return s, migrator
@@ -1442,7 +1395,12 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	ancestorPublished := time.Now().Add(-time.Hour).UTC()
 	fx.s3.putRawObjectAt(migrationIntentObjectKey(ancestor, 1), ancestorRecord, ancestorPublished)
 
-	m := &migrator{cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket}
+	kms := newFakeKMS()
+	m := &migrator{
+		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
+		kmsAPI:      kms,
+		generations: newTTLCache[*MigrationGeneration](migrationReadCacheEntries),
+	}
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, ed25519.SeedSize))
 	attData := &AttestationData{}
 	attData.SetResponseSigningKey(key)
@@ -1513,6 +1471,67 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 				{PublishedAt: ancestorPublished, Object: ancestorRecord},
 			},
 		}, got)
+	})
+
+	// A handoff names the key its snapshot hands off, with that key's latest
+	// state; the log is reused for migrationReadTTL.
+	t.Run("a handoff carries its key's state, cached", func(t *testing.T) {
+		targetPCR0 := strings.Repeat("56", 48)
+		targetKMSKeyID := "successor-key"
+		finalisationRecord := fx.finalised(t, 2,
+			fx.handoff(t, strings.Repeat("78", 48), targetKMSKeyID))
+		handoffPublished := time.Now().Add(-time.Minute).UTC()
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
+			finalisationRecord, handoffPublished)
+		kms.keyStates = map[string]*kmstypes.KeyMetadata{
+			targetKMSKeyID: {KeyState: kmstypes.KeyStatePendingDeletion},
+		}
+		serve := func(t *testing.T) MigrationGeneration {
+			t.Helper()
+			rr := httptest.NewRecorder()
+			s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet,
+				"/enclave/v1/migration?pcr0="+targetPCR0, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var got MigrationGeneration
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+			return got
+		}
+		got := serve(t)
+		require.Len(t, got.Records, 1)
+		// checked_at is when the log was read.
+		checkedAt := got.Records[0].Key.CheckedAt
+		require.WithinDuration(t, time.Now(), checkedAt, time.Minute)
+		want := MigrationGeneration{
+			PCR0: targetPCR0,
+			Records: []migration.Record{{
+				PublishedAt: handoffPublished, Object: finalisationRecord,
+				Key: &migration.KMSKeyStatus{
+					ID: targetKMSKeyID, State: keyStatePendingDeletion, CheckedAt: checkedAt,
+				},
+			}},
+		}
+
+		require.Equal(t, want, got)
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 3),
+			fx.object(t, 3, migrationIntentRequested, fx.source, fx.log.bucket,
+				mustDecodeHex(t, targetPCR0)), time.Now())
+		require.Equal(t, want, serve(t), "a record written within the TTL is not served yet")
+	})
+
+	// An unknown key state is usually a failed read, not an answer.
+	t.Run("a log with an unknown key state is reused briefly", func(t *testing.T) {
+		targetPCR0 := strings.Repeat("9a", 48)
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
+			fx.finalised(t, 2, fx.handoff(t, strings.Repeat("bc", 48), "unreadable-key")),
+			time.Now().UTC())
+		kms.describeErr = errors.New("kms unreachable")
+		t.Cleanup(func() { kms.describeErr = nil })
+
+		_, err := m.MigrationGeneration(ctx, targetPCR0)
+		require.NoError(t, err)
+
+		require.WithinDuration(t, time.Now().Add(unknownKeyStateTTL),
+			m.generations.entries[targetPCR0].expires, time.Second)
 	})
 
 	// A candidate has no signing key yet, so it refuses signed requests.
@@ -1591,3 +1610,6 @@ func TestMetricsMiddleware(t *testing.T) {
 		})
 	}
 }
+
+// genesisInfoOf is the genesis cache NewMigrator built for m.
+func genesisInfoOf(m Migrator) *ttlCache[*GenesisInfo] { return m.(*migrator).genesisInfo }

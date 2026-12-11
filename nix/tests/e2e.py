@@ -812,19 +812,14 @@ green.succeed(
     "and .migration_intent_bucket == $bucket'"
 )
 
-# The ancestor-key audit must name blue as the one prior generation and report
-# its key as live: blue's key was never deleted, so anything else -- and
-# "deleted" above all -- would be a false retirement receipt.
+# Green's genesis is blue, with blue's key live: it was never deleted, so
+# anything else -- and "deleted" above all -- would be a false retirement receipt.
 green.wait_until_succeeds(
     "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
-    f"| jq -e --arg prev '{BLUE_PCR0}' "
-    "'.ancestry.checked_at != null "
-    "and .ancestry.complete == true "
-    "and (.ancestry.generations | length) == 1 "
-    "and .ancestry.generations[0].pcr0 == $prev "
-    "and (.ancestry.generations[0].key_id | length) > 0 "
-    "and .ancestry.generations[0].state == \"exists\" "
-    "and (.ancestry | has(\"genesis\") | not)'",
+    f"| jq -e --arg prev '{BLUE_PCR0}' --arg key {shlex.quote(genesis_key)} "
+    "'.genesis.pcr0 == $prev "
+    "and .genesis.key.id == $key "
+    "and .genesis.key.state == \"exists\"'",
     timeout=60,
 )
 
@@ -842,6 +837,9 @@ blue_log = json.loads(
 )
 assert blue_log["pcr0"] == BLUE_PCR0, blue_log
 assert handoff in [record["object"] for record in blue_log["records"]], blue_log
+# Beside the attested handoff, green reports the state of the key blue created for it.
+handoff_key = next(r["key"] for r in blue_log["records"] if r["object"] == handoff)
+assert (handoff_key["id"], handoff_key["state"]) == (migration_key, "exists"), handoff_key
 verify_migration = (
     f"--genesis-pcr0 {BLUE_PCR0} --expected-pcr0 {GREEN_PCR0} --insecure-skip-cose-verify "
     f"--min-cooldown {MIGRATION_COOLDOWN_SECONDS}s"
@@ -850,6 +848,8 @@ verified = green.succeed(
     f"enclave verify-migration --base-url https://127.0.0.1 {verify_migration}"
 )
 assert f"{BLUE_PCR0}: handed off to {GREEN_PCR0}," in verified, verified
+assert f", key {migration_key} exists (checked " in verified, verified
+assert f"genesis {BLUE_PCR0}: key {genesis_key} exists (checked " in verified, verified
 assert "1 handed off, 0 pending, 0 ignored, 0 failed" in verified, verified
 
 leaf_issuer = served_leaf(green, "-noout -issuer")
@@ -1119,7 +1119,7 @@ for node in GREENS:
         f"| jq -e --arg prev '{BLUE_PCR0}' "
         "'.status == \"ready\" and .previous_pcr0 == $prev "
         "and (.previous_pcr0_attestation | length) > 0 "
-        "and .ancestry.complete == true'",
+        "and .genesis.pcr0 == $prev'",
         timeout=60,
     )
 assert kms_key_count() == kms_keys_before
@@ -1132,7 +1132,7 @@ for node in GREENS:
     assert waits == 1, (node.name, waits)
 
 # KMS deletion has a mandatory waiting period. Scheduling the retired blue key
-# must therefore appear as pending_deletion in green's ancestry.
+# must therefore appear as pending_deletion in green's genesis.
 cloud(
     f"kms schedule-key-deletion --key-id {shlex.quote(genesis_key)} "
     "--pending-window-in-days 7"
@@ -1143,10 +1143,8 @@ wait_enclave_healthy(green)
 green.wait_until_succeeds(
     "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
     f"| jq -e --arg key {shlex.quote(genesis_key)} "
-    "'.ancestry.complete == true "
-    "and (.ancestry.generations | length) == 1 "
-    "and .ancestry.generations[0].key_id == $key "
-    "and .ancestry.generations[0].state == \"pending_deletion\"'",
+    "'.genesis.key.id == $key "
+    "and .genesis.key.state == \"pending_deletion\"'",
     timeout=60,
 )
 

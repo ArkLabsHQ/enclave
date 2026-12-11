@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	kmscmd "github.com/aws/aws-sdk-go-v2/service/kms"
@@ -21,7 +19,6 @@ const (
 	keyStatePendingDeletion = "pending_deletion"
 	keyStateDeleted         = "deleted"
 	keyStateUnknown         = "unknown"
-	keyStateProbeTimeout    = 5 * time.Minute
 )
 
 type kmsW struct {
@@ -46,12 +43,7 @@ type KMS interface {
 
 type PrimaryKMS interface {
 	KMS
-	KeyAuditor
 	CreateMigrationKMS(ctx context.Context, newPCR0 string) (KMS, error)
-}
-
-type KeyAuditor interface {
-	KeyState(ctx context.Context, keyID string) string
 }
 
 func FetchOrCreatePrimaryKMS(
@@ -262,31 +254,6 @@ func (k *kmsW) CreateMigrationKMS(ctx context.Context, newPCR0 string) (KMS, err
 	return &kmsW{
 		cfg: k.cfg, nsm: k.nsm, kms: k.kms, keyID: *out.KeyMetadata.KeyId,
 	}, nil
-}
-
-func (k *kmsW) KeyState(ctx context.Context, keyID string) string {
-	if keyID == "" {
-		return keyStateUnknown
-	}
-	ctx, cancel := context.WithTimeout(ctx, keyStateProbeTimeout)
-	defer cancel()
-
-	out, err := k.kms.DescribeKey(ctx, &kmscmd.DescribeKeyInput{KeyId: aws.String(keyID)})
-	if err != nil {
-		var notFound *kmstypes.NotFoundException
-		if errors.As(err, &notFound) {
-			return keyStateDeleted
-		}
-		return keyStateUnknown
-	}
-	if out == nil || out.KeyMetadata == nil {
-		return keyStateUnknown
-	}
-	if out.KeyMetadata.KeyState == kmstypes.KeyStatePendingDeletion ||
-		out.KeyMetadata.KeyState == kmstypes.KeyStatePendingReplicaDeletion {
-		return keyStatePendingDeletion
-	}
-	return keyStateExists
 }
 
 func kmsKeyTags(cfg *Config, migration bool) []kmstypes.Tag {

@@ -195,6 +195,11 @@ func (b *Boot) establish(ctx context.Context, planned *plannedBoot) (bootState, 
 	if err != nil {
 		return bootState{}, err
 	}
+	// Found before anything is committed, so a chain that cannot be followed publishes nothing.
+	genesis, err := findGenesis(ctx, b.cfg, b.s3, b.nsm, config.snapshotBucket, snapshot)
+	if err != nil {
+		return bootState{}, fmt.Errorf("failed to find the genesis generation: %w", err)
+	}
 
 	kms, err := b.primaryKMS(ctx, snapshot.kmsKeyID)
 	if err != nil {
@@ -249,6 +254,7 @@ func (b *Boot) establish(ctx context.Context, planned *plannedBoot) (bootState, 
 	if err != nil {
 		return bootState{}, err
 	}
+	published.genesisPCR0, published.genesisKMSKeyID = genesis.ownerPCR0, genesis.kmsKeyID
 	return bootState{
 		kms:                       kms,
 		dek:                       &dek{key: storageKeyBytes},

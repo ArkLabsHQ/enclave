@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/ArkLabsHQ/enclave/client"
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/spf13/cobra"
 )
 
@@ -16,6 +18,7 @@ import (
 // first, and every failed check. Empty lists are [], not null.
 type migrationWalkReport struct {
 	Generations []generationReport `json:"generations"`
+	Genesis     *genesisReport     `json:"genesis"`
 	Failures    []string           `json:"failures"`
 }
 
@@ -37,11 +40,18 @@ type handoffReport struct {
 
 // migrationRecordReport is a verified intent record without its attestation.
 type migrationRecordReport struct {
-	Sequence    uint64    `json:"sequence"`
-	Action      string    `json:"action"`
-	TargetPCR0  string    `json:"target_pcr0"`
-	PublishedAt time.Time `json:"published_at"`
-	AttestedAt  time.Time `json:"attested_at"`
+	Sequence    uint64                  `json:"sequence"`
+	Action      string                  `json:"action"`
+	TargetPCR0  string                  `json:"target_pcr0"`
+	PublishedAt time.Time               `json:"published_at"`
+	AttestedAt  time.Time               `json:"attested_at"`
+	Key         *migration.KMSKeyStatus `json:"key,omitempty"`
+}
+
+// genesisReport is the chain's first generation and its KMS key, as GET /enclave/v1/info reports them.
+type genesisReport struct {
+	PCR0 string                 `json:"pcr0"`
+	Key  migration.KMSKeyStatus `json:"key"`
 }
 
 func newVerifyMigrationCommand() *cobra.Command {
@@ -63,8 +73,10 @@ off to, and so on, all as signed responses. Verifies each record's attestation
 by the generation that wrote it, resolves each log by the runtime's rules,
 checks that every finalised handoff waited --min-cooldown after its request,
 and requires the enclave at --expected-pcr0 to be reached. Reports every
-migration handed off and any migration still pending, as one JSON object on
-stdout with --json.`,
+migration handed off and any migration still pending, with the serving
+enclave's reading of each handoff's KMS key and of the genesis key, as one JSON
+object on stdout with --json. Fails if the enclave reports another genesis than
+--genesis-pcr0.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runVerifyMigration(cmd, verifyMigrationOptions{
@@ -121,7 +133,8 @@ func runVerifyMigration(cmd *cobra.Command, opts verifyMigrationOptions) error {
 	}
 	// Every record's attestation names the intent bucket.
 	var info struct {
-		MigrationIntentBucket string `json:"migration_intent_bucket"`
+		MigrationIntentBucket string         `json:"migration_intent_bucket"`
+		Genesis               *genesisReport `json:"genesis"`
 	}
 	if err := getVerifiedJSON(cmd.Context(), c, "/enclave/v1/info", &info); err != nil {
 		return err
@@ -139,12 +152,17 @@ func runVerifyMigration(cmd *cobra.Command, opts verifyMigrationOptions) error {
 			InsecureSkipCOSEVerify: opts.skipCOSE,
 		},
 	)
+	if info.Genesis != nil && !strings.EqualFold(info.Genesis.PCR0, opts.genesisPCR0) {
+		walk.Failures = append(walk.Failures,
+			fmt.Errorf("enclave reports genesis %s, not %s", info.Genesis.PCR0, opts.genesisPCR0))
+	}
 	if opts.jsonOutput {
-		if err := json.NewEncoder(os.Stdout).Encode(newMigrationWalkReport(walk)); err != nil {
+		report := newMigrationWalkReport(walk, info.Genesis)
+		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
 			return fmt.Errorf("encode migration walk: %w", err)
 		}
 	} else {
-		printMigrationWalk(walk)
+		printMigrationWalk(walk, info.Genesis)
 	}
 	if len(walk.Failures) > 0 {
 		return fmt.Errorf("%d migration checks failed", len(walk.Failures))
@@ -153,7 +171,7 @@ func runVerifyMigration(cmd *cobra.Command, opts verifyMigrationOptions) error {
 }
 
 // printMigrationWalk prints one line per record, finding and failure, then a summary.
-func printMigrationWalk(walk client.HandoffWalk) {
+func printMigrationWalk(walk client.HandoffWalk, genesis *genesisReport) {
 	var records, handoffs, pending, ignored int
 	for _, generation := range walk.Generations {
 		for _, err := range generation.Ignored {
@@ -164,12 +182,16 @@ func printMigrationWalk(walk client.HandoffWalk) {
 				record.Action, record.TargetPCR0, record.AttestedAt.Format(time.RFC3339))
 		}
 		for _, handoff := range generation.Handoffs {
-			fmt.Printf(
-				"%s: handed off to %s, requested %s (sequence %d), finalised %s (sequence %d)\n",
+			line := fmt.Sprintf(
+				"%s: handed off to %s, requested %s (sequence %d), finalised %s (sequence %d)",
 				generation.PCR0, handoff.Finalised.TargetPCR0,
 				handoff.Request.AttestedAt.Format(time.RFC3339), handoff.Request.Sequence,
 				handoff.Finalised.AttestedAt.Format(time.RFC3339), handoff.Finalised.Sequence,
 			)
+			if key := handoff.Finalised.Key; key != nil {
+				line += ", key " + keyAuditText(*key)
+			}
+			fmt.Println(line)
 		}
 		if request := generation.Pending; request != nil {
 			fmt.Printf(
@@ -188,6 +210,11 @@ func printMigrationWalk(walk client.HandoffWalk) {
 		handoffs += len(generation.Handoffs)
 		ignored += len(generation.Ignored)
 	}
+	if genesis == nil {
+		fmt.Println("genesis not reported")
+	} else {
+		fmt.Printf("genesis %s: key %s\n", genesis.PCR0, keyAuditText(genesis.Key))
+	}
 	for _, failure := range walk.Failures {
 		fmt.Printf("failed: %v\n", failure)
 	}
@@ -199,9 +226,10 @@ func printMigrationWalk(walk client.HandoffWalk) {
 }
 
 // newMigrationWalkReport converts walk to the --json output.
-func newMigrationWalkReport(walk client.HandoffWalk) migrationWalkReport {
+func newMigrationWalkReport(walk client.HandoffWalk, genesis *genesisReport) migrationWalkReport {
 	report := migrationWalkReport{
 		Generations: make([]generationReport, 0, len(walk.Generations)),
+		Genesis:     genesis,
 		Failures:    errorMessages(walk.Failures),
 	}
 	for _, generation := range walk.Generations {
@@ -243,7 +271,13 @@ func newMigrationRecordReport(record client.VerifiedMigrationRecord) migrationRe
 		TargetPCR0:  record.TargetPCR0,
 		PublishedAt: record.PublishedAt,
 		AttestedAt:  record.AttestedAt,
+		Key:         record.Key,
 	}
+}
+
+// keyAuditText describes a key reading as "<id> <state> (checked <time>)".
+func keyAuditText(key migration.KMSKeyStatus) string {
+	return fmt.Sprintf("%s %s (checked %s)", key.ID, key.State, key.CheckedAt.Format(time.RFC3339))
 }
 
 // errorMessages returns each error's message, [] when there are none.

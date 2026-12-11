@@ -44,6 +44,10 @@ type Snapshot struct {
 
 	// Empty at genesis; excluded from the root it attests.
 	transitionReceipt string
+
+	// Found at boot by following predecessors; never encoded or attested.
+	genesisPCR0     string
+	genesisKMSKeyID string
 }
 
 type snapshotRootPayloadV1 struct {
@@ -361,4 +365,36 @@ func decodeSnapshot(cfg *Config, raw []byte) (Snapshot, error) {
 		tlsKeyCiphertext:          base64.StdEncoding.EncodeToString(doc.TLSKeyCiphertext),
 		migrationIntentBucketName: doc.Bucket,
 	}, nil
+}
+
+// findGenesis follows predecessors through verified snapshots to the one that has none.
+func findGenesis(
+	ctx context.Context, cfg *Config, s3api S3API, nsm NSM, bucket string, current Snapshot,
+) (Snapshot, error) {
+	visited := map[string]bool{current.ownerPCR0: true}
+	for current.predecessorPCR0 != "" {
+		if current.predecessorKMSKeyID == "" {
+			return Snapshot{}, fmt.Errorf("%s names no predecessor key",
+				prefix16(current.ownerPCR0))
+		}
+		if visited[current.predecessorPCR0] {
+			return Snapshot{}, fmt.Errorf("ancestor chain returns to %s",
+				prefix16(current.predecessorPCR0))
+		}
+		visited[current.predecessorPCR0] = true
+
+		predecessor, err := readSnapshot(ctx, cfg, s3api, nsm, bucket, current.predecessorPCR0)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if predecessor == nil {
+			return Snapshot{}, fmt.Errorf("no snapshot for %s", prefix16(current.predecessorPCR0))
+		}
+		if predecessor.kmsKeyID != current.predecessorKMSKeyID {
+			return Snapshot{}, fmt.Errorf("snapshot of %s has unexpected KMS key ID",
+				prefix16(current.predecessorPCR0))
+		}
+		current = *predecessor
+	}
+	return current, nil
 }

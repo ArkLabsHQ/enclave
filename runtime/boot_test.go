@@ -346,7 +346,9 @@ func TestGenesisPublishesItsSnapshotAndNothingToSSM(t *testing.T) {
 	require.Equal(t, before, fx.ssmf.params, "genesis must write nothing to SSM")
 	requireNoGenerationSSMReads(t, fx.ssmf)
 	state := fx.published(t)
-	require.Equal(t, result.snapshot, *state)
+	want := *state
+	want.genesisPCR0, want.genesisKMSKeyID = state.ownerPCR0, state.kmsKeyID
+	require.Equal(t, want, result.snapshot, "a genesis is its own genesis")
 	require.Equal(t, result.kms.KeyID(), state.kmsKeyID)
 	require.Empty(t, state.predecessorPCR0)
 	require.Empty(t, state.transitionReceipt)
@@ -766,6 +768,11 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 		fake, ssm := stateOriginTestSSM(nil)
 		s3f := newFakeS3()
 		s3f.versioned = true
+		// The predecessor's genesis snapshot, which the successor's genesis lookup follows.
+		predecessorState := &snapshotTestFixture{s3f: s3f, signer: signer}
+		predecessorState.seed(t, prev, predecessorState.body(
+			t, testGenerationSnapshot(prev, nil, "previous-key"), nil,
+		), bootAt.Add(-time.Hour))
 		for _, seed := range a.intents {
 			if seed.action == migrationIntentFinalised {
 				seedMigrationFinalisedIntent(
@@ -809,7 +816,8 @@ func TestMigrationBootAdoptsOnlyAnAuthorizedHandoff(t *testing.T) {
 		require.Zero(t, out.kms.decryptCalls, "nothing may decrypt before the handoff verifies")
 		require.Equal(t, out.before, out.ssm.params, "a refused adoption writes nothing to SSM")
 		for key := range out.s3.objects {
-			require.False(t, strings.HasPrefix(key, snapshotObjectPrefix),
+			require.False(t,
+				strings.HasPrefix(key, snapshotObjectPrefix) && key != snapshotObjectKey(prevHex),
 				"a refused adoption must not publish %s", key)
 		}
 	}
@@ -1078,7 +1086,8 @@ func TestMigrationSnapshotOutlivesItsHandoff(t *testing.T) {
 	require.Equal(t, genesis.masterSeed, resumed.masterSeed)
 	require.Len(t, fx.s3f.objects[snapshotObjectKey(greenHex)], 1)
 	requireNoGenerationSSMReads(t, fx.ssmf)
-	require.Equal(t, keyStateDeleted, resumed.kms.KeyState(ctx, genesis.kms.KeyID()))
+	require.Equal(t, keyStateDeleted,
+		(&migrator{kmsAPI: fx.kmsf}).describeKeyState(ctx, genesis.kms.KeyID()))
 }
 
 // stateOriginTestPCR0Hex is the PCR0 every boot test runs as.

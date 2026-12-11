@@ -30,6 +30,7 @@ const (
 	envInsecureVerifySkipped = "ENCLAVE_INSECURE_VERIFY_SKIPPED"
 	envVerifyClockSource     = "ENCLAVE_VERIFY_CLOCK_SOURCE"
 	envMigrationCooldown     = "ENCLAVE_MIGRATION_COOLDOWN"
+	envMigrationReadTTL      = "ENCLAVE_MIGRATION_READ_TTL"
 
 	// Networking and telemetry.
 	envFQDN             = "ENCLAVE_FQDN"
@@ -161,6 +162,7 @@ type Config struct {
 	IntentRetention       time.Duration
 	IntentWriteTimeout    time.Duration
 	MigrationCooldown     time.Duration
+	MigrationReadTTL      time.Duration
 	ClockSyncInterval     time.Duration
 	LogShipInterval       time.Duration
 	LogRetentionDays      int32
@@ -267,6 +269,9 @@ func LoadConfig() (*Config, error) {
 		}
 
 		cfg.MigrationCooldown = d
+	}
+	if cfg.MigrationReadTTL, err = takeMigrationReadTTL(); err != nil {
+		return nil, err
 	}
 
 	for v := range strings.SplitSeq(takeEnv(envOverrideAllowList), ",") {
@@ -484,6 +489,12 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 			c.OtelEndpointEnv = p.Value
 		case envOtelTokenEnv:
 			c.OtelTokenEnv = p.Value
+		case envMigrationReadTTL:
+			ttl, err := parseMigrationReadTTL(p.Value)
+			if err != nil {
+				return err
+			}
+			c.MigrationReadTTL = ttl
 		// key is not an overridable env var, check if overriding is allowed by the app
 		default:
 			if _, allowed := c.OverrideAllowList[key]; !allowed {
@@ -628,6 +639,35 @@ func logRetentionDays() int32 {
 		return defaultLogRetentionDays
 	}
 	return int32(days)
+}
+
+// takeMigrationReadTTL reads ENCLAVE_MIGRATION_READ_TTL; zero would disable caching.
+func takeMigrationReadTTL() (time.Duration, error) {
+	value := takeEnv(envMigrationReadTTL)
+	if value == "" {
+		return migrationReadTTL, nil
+	}
+	return parseMigrationReadTTL(value)
+}
+
+// parseMigrationReadTTL bounds a read TTL from the image or the SSM overlay, holding it between the minimum and maximum.
+func parseMigrationReadTTL(value string) (time.Duration, error) {
+	ttl, err := time.ParseDuration(value)
+	switch {
+	case err != nil:
+		return 0, fmt.Errorf("invalid %s %q: %w", envMigrationReadTTL, value, err)
+	case ttl <= 0:
+		return 0, fmt.Errorf("%s must be positive", envMigrationReadTTL)
+	case ttl < minMigrationReadTTL:
+		slog.Warn("raising migration read TTL",
+			"env", envMigrationReadTTL, "value", value, "floor", minMigrationReadTTL)
+		return minMigrationReadTTL, nil
+	case ttl > maxMigrationReadTTL:
+		slog.Warn("capping migration read TTL",
+			"env", envMigrationReadTTL, "value", value, "cap", maxMigrationReadTTL)
+		return maxMigrationReadTTL, nil
+	}
+	return ttl, nil
 }
 
 // warnUnrecognizedEnclaveEnv logs every ENCLAVE_* variable left in the

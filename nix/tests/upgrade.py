@@ -21,3 +21,9 @@ green.succeed(
     "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
     f"| jq -e --arg prev '{BLUE_PCR0}' '.previous_pcr0 == $prev'"
 )
+# Green finds its genesis through the snapshots the previous release wrote.
+green.wait_until_succeeds(
+    "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+    f"| jq -e --arg prev '{BLUE_PCR0}' '.genesis.pcr0 == $prev'",
+    timeout=60,
+)

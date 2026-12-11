@@ -43,6 +43,21 @@ func TestEverySignalHasAUniqueName(t *testing.T) {
 	require.Equal(t, "unknown", signalCount.String(), "the sentinel must not name a stream")
 }
 
+func TestTimedKeepsAClientWithoutATransportUsable(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(up.Close)
+	telemetry := NewTelemetry(testCfg, nil)
+
+	timed := telemetry.timed(otlpEndpointLogs, otlpClient{base: up.URL, client: &http.Client{}})
+
+	resp, err := timed.client.Get(up.URL)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+}
+
 func TestJSONErrorEncodesTheMessage(t *testing.T) {
 	body := jsonError(`quote " backslash \ and <angle>`)
 

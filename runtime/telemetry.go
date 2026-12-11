@@ -659,8 +659,14 @@ func (t *Telemetry) timed(endpoint otlpEndpoint, c otlpClient) otlpClient {
 	if c.client == nil {
 		return c
 	}
+	// Setting a non-nil Transport on the copy defeats http.Client's own fallback,
+	// so make it here: a client built without one must not round-trip into nil.
+	next := c.client.Transport
+	if next == nil {
+		next = http.DefaultTransport
+	}
 	client := *c.client
-	client.Transport = &timedTransport{t: t, endpoint: endpoint, next: c.client.Transport}
+	client.Transport = &timedTransport{t: t, endpoint: endpoint, next: next}
 	return otlpClient{base: c.base, client: &client}
 }
 

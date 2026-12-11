@@ -712,14 +712,11 @@ func (m *migrator) verifyChallengeResponses(
 func (m *migrator) mayAbortMigration(
 	ctx context.Context, verifyLease func(context.Context) error, targets ...string,
 ) (bool, error) {
-	abortParam := m.cfg.migrationResponseParam(m.pcr0, migrationAbortResponse)
-	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam)
+	abortedPCR0, err := m.abortedTarget(ctx, targets...)
 	if err != nil {
-		return false, fmt.Errorf("read migration abort: %w", err)
+		return false, err
 	}
-	if abortedPCR0 == "" || !slices.ContainsFunc(targets, func(target string) bool {
-		return strings.EqualFold(abortedPCR0, target)
-	}) {
+	if abortedPCR0 == "" {
 		return false, nil
 	}
 
@@ -733,6 +730,26 @@ func (m *migrator) mayAbortMigration(
 	}
 	slog.Warn("migration abort recorded", "target_pcr0", prefix16(abortedPCR0))
 	return true, nil
+}
+
+// abortedTarget returns the target the abort parameter names, "" for none. It
+// only reads: recording an abort is the lease holder's, in mayAbortMigration.
+func (m *migrator) abortedTarget(ctx context.Context, targets ...string) (string, error) {
+	abortParam := m.cfg.migrationResponseParam(m.pcr0, migrationAbortResponse)
+	// Uncached: a cached earlier abort would hide one written during the handoff.
+	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam, WithoutCache())
+	if err != nil {
+		return "", fmt.Errorf("read migration abort: %w", err)
+	}
+	if abortedPCR0 == "" {
+		return "", nil
+	}
+	if !slices.ContainsFunc(targets, func(target string) bool {
+		return strings.EqualFold(abortedPCR0, target)
+	}) {
+		return "", nil
+	}
+	return abortedPCR0, nil
 }
 
 func (m *migrator) eligibleHandOff(ctx context.Context) (*MigrationStatus, error) {
@@ -809,6 +826,17 @@ func (m *migrator) handOffToSuccessor(
 		masterSeedCiphertext:      seedCiphertext,
 		tlsKeyCiphertext:          tlsKeyCiphertext,
 		migrationIntentBucketName: m.intent.bucket,
+	}
+
+	// The abort parameter was last read before this key was minted, and only a
+	// lease holder's next poll records one: re-read it so an abort written
+	// during the handoff still stops the commit.
+	aborted, err := m.abortedTarget(ctx, targetPCR0)
+	if err != nil {
+		return err
+	}
+	if aborted != "" {
+		return fmt.Errorf("%w: abort names %s", errMigrationIntentAborted, prefix16(aborted))
 	}
 
 	// Checked last: a replica that lost the lease to a peer, which may be

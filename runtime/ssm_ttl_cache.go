@@ -49,6 +49,9 @@ func (s *ssmTTLCache) MustGet(
 	if so.withDecryption {
 		return s.ssm.MustGet(ctx, key, opts...)
 	}
+	if so.uncached {
+		return s.ssm.MustGet(ctx, key, opts...)
+	}
 
 	if val, ok := s.get(key); ok {
 		return val, nil
@@ -72,6 +75,9 @@ func (s *ssmTTLCache) MayGet(
 	}
 
 	if so.withDecryption {
+		return s.ssm.MayGet(ctx, key, opts...)
+	}
+	if so.uncached {
 		return s.ssm.MayGet(ctx, key, opts...)
 	}
 

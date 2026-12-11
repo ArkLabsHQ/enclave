@@ -30,11 +30,19 @@ type SSM interface {
 
 type SSMGetOptions struct {
 	withDecryption bool
+	uncached       bool
 }
 
 func WithDecryption() SSMGetOption {
 	return func(so *SSMGetOptions) {
 		so.withDecryption = true
+	}
+}
+
+// WithoutCache reads SSM itself, for a value that must not be stale.
+func WithoutCache() SSMGetOption {
+	return func(so *SSMGetOptions) {
+		so.uncached = true
 	}
 }
 

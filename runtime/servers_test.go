@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -650,6 +651,99 @@ func TestExternalMuxSeparatesRuntimeAndApplicationRoutes(t *testing.T) {
 		require.Equal(t, "/enclave/", rr.Header().Get("Location"))
 		require.NotContains(t, proxied, "/enclave")
 	})
+}
+
+func TestProxiedRequestCarriesTheHTTPSScheme(t *testing.T) {
+	var scheme string
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scheme = r.Header.Get("X-Forwarded-Proto")
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	// An https target marks the request as arriving over TLS, as the public listener's do.
+	r := httptest.NewRequest(http.MethodGet, "https://enclave.test/anything", nil)
+	r.Header.Set("X-Forwarded-Proto", "http")
+	rr := httptest.NewRecorder()
+	s.em.ServeHTTP(rr, r)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, "https", scheme)
+}
+
+// A query part Go cannot parse, such as one with a semicolon, still reaches the application.
+func TestProxiedRequestKeepsTheQueryAsSent(t *testing.T) {
+	var query string
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	r := httptest.NewRequest(http.MethodGet, "https://enclave.test/search?q=a;b&limit=10", nil)
+	rr := httptest.NewRecorder()
+	s.em.ServeHTTP(rr, r)
+
+	require.Equal(t, []any{http.StatusOK, "q=a;b&limit=10"}, []any{rr.Code, query})
+}
+
+// An upgrade needs the client's socket, so the response wrappers the public
+// handler adds must not hide http.Hijacker from the proxy.
+func TestProxiedUpgradeReachesTheClientSocket(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	// The real public handler, so every wrapper it installs is in the way.
+	public := httptest.NewServer(s.ext.Handler)
+	defer public.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(public.URL, "http://"))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err = conn.Write([]byte("GET /ws HTTP/1.1\r\nHost: enclave.test\r\n" +
+		"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	require.NoError(t, err)
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err)
+
+	require.Equal(t, "HTTP/1.1 101 Switching Protocols\r\n", status)
 }
 
 type recordedSpans struct {

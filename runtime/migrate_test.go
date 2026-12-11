@@ -332,7 +332,11 @@ func TestHandOffToSuccessor(t *testing.T) {
 		err := fx.m.handOffToSuccessor(ctx, leaseHeld)
 
 		require.NoError(t, err)
-		require.Empty(t, fx.ssmf.calls, "finalise reads nothing from SSM")
+		require.Equal(t,
+			[]string{fx.m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse)},
+			fx.ssmf.calls,
+			"finalise reads only the abort parameter",
+		)
 		require.Equal(t, before, fx.ssmf.params, "finalise writes nothing to SSM")
 
 		status, err := fx.m.MigrationStatus(ctx)
@@ -1099,6 +1103,54 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 	}
 	// released counts the handoffs m has released, whatever became of them.
 	released := func(m *migrator) int { return finalisedIntentCount(m.intent.s3.(*fakeS3)) }
+
+	t.Run("an abort written during the handoff stops the commit", func(t *testing.T) {
+		m, ssmf, session := setup(t)
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		answer(t, m, session, newPCR0)
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		// The abort lands while the key is being minted: absent on the eligible
+		// round's first read, named on the re-read before the commit.
+		ssmf.getSeq = map[string][]string{
+			m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse): {"", newPCR0},
+		}
+
+		require.ErrorIs(t,
+			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
+		)
+		require.Zero(t, released(m), "a late abort must stop the handoff before it releases")
+
+		// Nothing is lost: the next round records the abort as it always would.
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		status, err := m.MigrationStatus(ctx)
+		require.NoError(t, err)
+		require.Equal(t, migrationStateAborted, status.State)
+	})
+
+	t.Run("an abort replacing an earlier one is not hidden by the cache", func(t *testing.T) {
+		m, ssmf, session := setup(t)
+		m.ssm = NewSSMTTLCache(m.ssm, time.Minute) // as production wraps it
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		answer(t, m, session, newPCR0)
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		// The abort still names an earlier candidate on the eligible round's first
+		// read, and names this target by the re-read before the commit.
+		earlierTarget := strings.Repeat("ef", 48)
+		ssmf.getSeq = map[string][]string{
+			m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse): {
+				earlierTarget, newPCR0,
+			},
+		}
+
+		require.ErrorIs(t,
+			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
+		)
+		require.Zero(t, released(m), "a cached abort must not let the handoff release")
+	})
 
 	t.Run("a candidate answering is the whole trigger", func(t *testing.T) {
 		m, _, session := setup(t)

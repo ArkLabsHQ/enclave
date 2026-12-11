@@ -400,10 +400,8 @@ func TestTakeMigrationReadTTL(t *testing.T) {
 		{name: "unset", wantTTL: time.Minute},
 		{name: "override", value: " 5m ", wantTTL: 5 * time.Minute},
 		{name: "the maximum", value: "10m", wantTTL: 10 * time.Minute},
-		{
-			name: "above the maximum", value: "10m1s",
-			wantErr: "ENCLAVE_MIGRATION_READ_TTL must be at most 10m0s",
-		},
+		{name: "above the maximum is capped", value: "10m1s", wantTTL: 10 * time.Minute},
+		{name: "below the minimum is raised", value: "1ns", wantTTL: time.Second},
 		{name: "zero", value: "0s", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
 		{name: "negative", value: "-1m", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
 		{
@@ -610,12 +608,13 @@ func TestApplySSMOverlay(t *testing.T) {
 	t.Run("updates mutable runtime config", func(t *testing.T) {
 		cfg := *testCfg
 		err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
-			path(envAppPort):       "9090",
-			path(envFQDN):          "app.example.com",
-			path(envUseACME):       "TRUE",
-			path(envACMEDirectory): "https://acme.example.com/directory",
-			path(envACMEEmail):     "ops@example.com",
-			path(envACMECA):        "test-ca",
+			path(envAppPort):          "9090",
+			path(envFQDN):             "app.example.com",
+			path(envUseACME):          "TRUE",
+			path(envACMEDirectory):    "https://acme.example.com/directory",
+			path(envACMEEmail):        "ops@example.com",
+			path(envACMECA):           "test-ca",
+			path(envMigrationReadTTL): "5m",
 		}))
 		require.NoError(t, err)
 		require.Equal(t, "9090", cfg.AppPort)
@@ -625,6 +624,7 @@ func TestApplySSMOverlay(t *testing.T) {
 		require.Equal(t, "https://acme.example.com/directory", cfg.ACMEDirectory)
 		require.Equal(t, "ops@example.com", cfg.ACMEEmail)
 		require.Equal(t, "test-ca", cfg.ACMECA)
+		require.Equal(t, 5*time.Minute, cfg.MigrationReadTTL)
 	})
 
 	t.Run("rejects invalid application port", func(t *testing.T) {
@@ -635,6 +635,17 @@ func TestApplySSMOverlay(t *testing.T) {
 
 		require.ErrorContains(t, err, "invalid application port")
 		require.Equal(t, testCfg.AppPort, cfg.AppPort)
+	})
+
+	// The overlay is host-written, so it is held to the image's bounds.
+	t.Run("caps a migration read TTL above the maximum", func(t *testing.T) {
+		cfg := *testCfg
+		err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
+			path(envMigrationReadTTL): "1h",
+		}))
+
+		require.NoError(t, err)
+		require.Equal(t, maxMigrationReadTTL, cfg.MigrationReadTTL)
 	})
 
 	t.Run("rejects colliding telemetry names", func(t *testing.T) {

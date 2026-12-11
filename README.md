@@ -409,7 +409,7 @@ is disabled; the boot fails without it.
 | Variable | Default | Purpose |
 |---|---|---|
 | `ENCLAVE_MIGRATION_COOLDOWN` | `24h` | Overrides the wait between a candidate's attestation being adopted and the handoff committing: the abort window. Can be set in either production or dev mode; unset defaults to 24 hours in both. Must parse as a duration and must not be negative; an explicit `0s` disables the wait. EIF-baked, never read from the SSM overlay. |
-| `ENCLAVE_MIGRATION_READ_TTL` | `1m` | How long `/enclave/v1/migration` logs and KMS key states are reused before they are read again; see [Key audit](#key-audit). Must parse as a positive duration of at most `10m`. EIF-baked, never read from the SSM overlay. |
+| `ENCLAVE_MIGRATION_READ_TTL` | `1m` | How long `/enclave/v1/migration` logs and KMS key states are reused before they are read again; see [Key audit](#key-audit). Must parse as a positive duration; one below `1s` is raised to `1s`, and one above `10m` capped to `10m`, with a warning. SSM-overridable within the same bounds, so served state may be up to `10m` old whatever the image sets. |
 | `ENCLAVE_LOG_SHIP_INTERVAL` | `10s` | Export cadence for the runtime's own logs, spans and metrics. The application's cadence is its own exporter's. |
 | `ENCLAVE_LOG_RETENTION_DAYS` | `30` | Retention applied to created log groups. |
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required | Child environment variable that receives the OTLP/HTTP base URL. Must be set in the image. SSM-overridable. |
@@ -688,6 +688,7 @@ passes the final application port to the child as described in
 | `ENCLAVE_ACME_CA` | PEM CA bundle for a private ACME server. |
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required name of the child's OTLP endpoint variable. |
 | `ENCLAVE_OTEL_TOKEN_ENV` | Required name of the child's OTLP bearer-token variable. |
+| `ENCLAVE_MIGRATION_READ_TTL` | How long served intent logs and key states are reused; a positive duration, held between `1s` and `10m`. Anything else fails the boot. |
 
 `ENCLAVE_FQDN` and the four ACME settings start with their baked values, which
 the overlay may replace; `ENCLAVE_FQDN` defaults to `localhost` and ACME to off.
@@ -947,7 +948,8 @@ A state is read from KMS when asked for and reused for
 `ENCLAVE_MIGRATION_READ_TTL`, a minute by default; `checked_at` is when it was
 read. An `unknown` state is reused for only thirty seconds, so a throttled or
 failed read is retried soon. Intent logs are reused for the same TTL, and no
-longer than the key states they carry.
+longer than the key states they carry. The SSM overlay can raise the TTL to its
+`10m` cap, and a log carries no read time, so allow for one up to ten minutes old.
 
 `genesis` is found once per boot, before anything is decrypted or published:
 each snapshot's predecessor is followed through the published `snapshot/<pcr0>`

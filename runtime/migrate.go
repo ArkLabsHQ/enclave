@@ -32,6 +32,7 @@ const (
 	// migrationReadTTL is how long served intent logs and key states are reused by default.
 	migrationReadTTL          = time.Minute
 	maxMigrationReadTTL       = 10 * time.Minute
+	minMigrationReadTTL       = time.Second // so a tiny TTL cannot turn the cache off
 	migrationReadCacheEntries = 1024
 	// unknownKeyStateTTL caps reuse of an unknown key state, so a failed read retries soon.
 	unknownKeyStateTTL = 30 * time.Second

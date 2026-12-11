@@ -447,6 +447,12 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 			c.OtelEndpointEnv = p.Value
 		case envOtelTokenEnv:
 			c.OtelTokenEnv = p.Value
+		case envMigrationReadTTL:
+			ttl, err := parseMigrationReadTTL(p.Value)
+			if err != nil {
+				return err
+			}
+			c.MigrationReadTTL = ttl
 		// key is not an overridable env var, check if overriding is allowed by the app
 		default:
 			if _, allowed := c.OverrideAllowList[key]; !allowed {
@@ -599,14 +605,25 @@ func takeMigrationReadTTL() (time.Duration, error) {
 	if value == "" {
 		return migrationReadTTL, nil
 	}
+	return parseMigrationReadTTL(value)
+}
+
+// parseMigrationReadTTL bounds a read TTL from the image or the SSM overlay, holding it between the minimum and maximum.
+func parseMigrationReadTTL(value string) (time.Duration, error) {
 	ttl, err := time.ParseDuration(value)
 	switch {
 	case err != nil:
 		return 0, fmt.Errorf("invalid %s %q: %w", envMigrationReadTTL, value, err)
 	case ttl <= 0:
 		return 0, fmt.Errorf("%s must be positive", envMigrationReadTTL)
+	case ttl < minMigrationReadTTL:
+		slog.Warn("raising migration read TTL",
+			"env", envMigrationReadTTL, "value", value, "floor", minMigrationReadTTL)
+		return minMigrationReadTTL, nil
 	case ttl > maxMigrationReadTTL:
-		return 0, fmt.Errorf("%s must be at most %s", envMigrationReadTTL, maxMigrationReadTTL)
+		slog.Warn("capping migration read TTL",
+			"env", envMigrationReadTTL, "value", value, "cap", maxMigrationReadTTL)
+		return maxMigrationReadTTL, nil
 	}
 	return ttl, nil
 }

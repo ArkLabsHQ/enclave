@@ -29,6 +29,7 @@ const (
 	envDev                   = "ENCLAVE_DEV"
 	envInsecureVerifySkipped = "ENCLAVE_INSECURE_VERIFY_SKIPPED"
 	envVerifyClockSource     = "ENCLAVE_VERIFY_CLOCK_SOURCE"
+	envClockSyncSkipped      = "ENCLAVE_CLOCK_SYNC_SKIPPED"
 	envMigrationCooldown     = "ENCLAVE_MIGRATION_COOLDOWN"
 	envMigrationReadTTL      = "ENCLAVE_MIGRATION_READ_TTL"
 
@@ -158,6 +159,7 @@ type Config struct {
 	KMSLocked             bool
 	InsecureVerifySkipped bool
 	VerifyClockSource     bool
+	ClockSyncSkipped      bool
 	SnapshotRetention     time.Duration // Object Lock on snapshot/<pcr0>, not the intent's
 	IntentRetention       time.Duration
 	IntentWriteTimeout    time.Duration
@@ -237,6 +239,7 @@ func LoadConfig() (*Config, error) {
 
 	// Taken in every mode so it never reaches the app; it only applies in dev mode.
 	insecureVerifySkipped := takeEnv(envInsecureVerifySkipped) == "true"
+	clockSyncSkipped := takeEnv(envClockSyncSkipped) == "true"
 	if takeEnv(envDev) == "true" {
 		cfg.KMSLocked = false
 		cfg.SnapshotRetention = devSnapshotRetention
@@ -247,6 +250,7 @@ func LoadConfig() (*Config, error) {
 		// only allow overriding cfg.InsecureVerifySkipped in dev mode
 		// It is false by default unless explicitly overridden
 		cfg.InsecureVerifySkipped = insecureVerifySkipped
+		cfg.ClockSyncSkipped = clockSyncSkipped
 	}
 
 	if cfg.ExportTraces, err = takeEnvBool(envTraces); err != nil {

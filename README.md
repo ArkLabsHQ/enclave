@@ -500,7 +500,9 @@ probes for paths such as `/.env` and `/.git/config`. Alarm on
 `enclave_http_server_errors_total` and on `enclave_app_proxied_errors_total`, which counts
 the proxy failing to reach the app; that `502` is also a server error. `404`s on the
 public listener are counted but not written to the access log; other `4xx`, such as a
-real client's `400` or `401`, still are. Apps should create spans only for the routes
+real client's `400` or `401`, still are. Connections that close before sending a TLS
+handshake, such as NLB TCP health checks, are not logged; other handshake errors
+are. Apps should create spans only for the routes
 they serve, for example by skipping requests whose `r.Pattern` is empty with Go's
 `ServeMux`, or sample them.
 

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"maps"
 	"net"
@@ -92,6 +93,8 @@ type servers struct {
 	ancestry atomic.Value // Ancestry, set once state is established
 }
 
+type publicErrorLog struct{}
+
 func SetupHttpServers(
 	rt RuntimeState,
 	cfg Config,
@@ -157,6 +160,7 @@ func SetupHttpServers(
 			MinVersion:     tls.VersionTLS12,
 			NextProtos:     []string{"h2", "http/1.1"},
 		},
+		ErrorLog: log.New(publicErrorLog{}, "", 0),
 	}
 
 	int := &http.Server{
@@ -211,6 +215,17 @@ func (s *servers) Start(ctx context.Context, cfg Config) error {
 	}()
 
 	return nil
+}
+
+func (publicErrorLog) Write(line []byte) (int, error) {
+	message := strings.TrimSuffix(string(line), "\n")
+	level := slog.LevelInfo
+	if strings.HasPrefix(message, "http: TLS handshake error from ") &&
+		strings.HasSuffix(message, ": EOF") {
+		level = slog.LevelDebug
+	}
+	slog.Log(context.Background(), level, message)
+	return len(line), nil
 }
 
 func registerRuntimeV1Handlers(

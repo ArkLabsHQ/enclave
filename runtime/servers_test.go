@@ -1591,3 +1591,56 @@ func TestMetricsMiddleware(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicListenerErrorLogLevels(t *testing.T) {
+	before := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(before) })
+
+	for _, tc := range []struct {
+		name, sent, message, level string
+	}{
+		{"closed before the handshake", "", ": EOF", "DEBUG"},
+		{"closed during the handshake", "\x16\x03\x01", ": unexpected EOF", "INFO"},
+		{
+			"plain HTTP",
+			"GET / HTTP/1.1\r\n\r\n",
+			": client sent an HTTP request to an HTTPS server",
+			"INFO",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs, logWriter := io.Pipe()
+			defer func() { _ = logs.Close() }()
+			timeout := time.AfterFunc(10*time.Second, func() { _ = logWriter.Close() })
+			defer timeout.Stop()
+			slog.SetDefault(slog.New(
+				slog.NewJSONHandler(logWriter, &slog.HandlerOptions{Level: slog.LevelDebug}),
+			))
+
+			s := SetupHttpServers(
+				NewRuntimeState(),
+				Config{AppWebSrv: &url.URL{Scheme: "http", Host: "127.0.0.1:0"}},
+				&nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+			).(*servers)
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			go func() { _ = s.ext.ServeTLS(listener, "", "") }()
+			defer func() { _ = s.ext.Close() }()
+
+			conn, err := net.Dial("tcp", listener.Addr().String())
+			require.NoError(t, err)
+			_, err = conn.Write([]byte(tc.sent))
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
+
+			var record struct{ Level, Msg string }
+			require.NoError(t, json.NewDecoder(logs).Decode(&record))
+			require.Regexp(
+				t,
+				`^http: TLS handshake error from 127\.0\.0\.1:\d+`+tc.message+`$`,
+				record.Msg,
+			)
+			require.Equal(t, tc.level, record.Level)
+		})
+	}
+}

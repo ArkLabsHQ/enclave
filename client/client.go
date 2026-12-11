@@ -102,8 +102,10 @@ type AttestationResult struct {
 	// MigrationCooldown is how long after the attestation the enclave may hand
 	// off to MigrationTargetPCR0; zero once it may, or when none is pending.
 	MigrationCooldown time.Duration
-	// MigrationTargetPCR0 is the hex PCR0 of the image the enclave has a
-	// pending intent to migrate to; empty when none is pending.
+	// MigrationTargetPCR0 is the hex PCR0 of the image this enclave has
+	// committed its state to, pending or already released; empty when it names
+	// no single target. A target with no cooldown left may hold the state
+	// already, so verify that generation too.
 	MigrationTargetPCR0 string
 	// Timestamp is when the NSM produced the attestation document.
 	Timestamp  time.Time

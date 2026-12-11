@@ -189,8 +189,11 @@ func verifyPCRs(docPCRs map[uint][]byte, expected []string) (map[uint]string, er
 //
 // Total 149 bytes: the raw TLS PublicKey hash at bytes 7:39, the raw Ed25519
 // response-signing public key at bytes 47:79, the seconds left of the pending
-// migration's cooldown as a big-endian uint64 at bytes 88:96, and the pending
-// migration's target PCR0 at bytes 101:149, all zero when none is pending.
+// migration's cooldown as a big-endian uint64 at bytes 88:96, and the handoff
+// target's PCR0 at bytes 101:149. The target is named while a handoff to it is
+// pending and once it is finalised, so a zero cooldown with a named target
+// means the handoff may already have released this enclave's state. Both are
+// zero when the enclave names no single target.
 const (
 	udHashPrefix     = "sha256:"
 	udTLSStart       = len(udHashPrefix)

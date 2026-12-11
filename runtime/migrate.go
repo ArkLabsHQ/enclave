@@ -63,10 +63,14 @@ type MigrationStatus struct {
 type MigrationGeneration = migration.Generation
 
 // Serialize encodes "cooldown:", RemainingSeconds as a big-endian uint64,
-// "pcr0:", then the 48-byte target PCR0 (70 bytes), zero unless cooling down or eligible.
+// "pcr0:", then the 48-byte target PCR0 (70 bytes). The target is named once a
+// handoff to it is pending and stays named once it is finalised: a client that
+// verifies only the attestation must not see a released generation as clean.
+// It is zero where there is no single target: none, aborted or ambiguous.
 func (s *MigrationStatus) Serialize() ([]byte, error) {
 	var target [sha512.Size384]byte
-	if s.State == migrationStateCoolingDown || s.State == migrationStateEligible {
+	switch s.State {
+	case migrationStateCoolingDown, migrationStateEligible, migrationStateFinalised:
 		_, raw, err := normalizePCR0(s.TargetPCR0)
 		if err != nil {
 			return nil, fmt.Errorf("pending migration target PCR0: %w", err)

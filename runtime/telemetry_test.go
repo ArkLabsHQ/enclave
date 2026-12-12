@@ -239,6 +239,17 @@ func TestShutdownFlushesLogsWhenATraceExportHangs(t *testing.T) {
 	require.True(t, flushed, "a hung trace export must not cost the fatal log record")
 }
 
+func TestSlogHandlerSkipsTCPHealthChecks(t *testing.T) {
+	var stderr bytes.Buffer
+	logger := slog.New(newSlogHandler(&stderr, nil))
+
+	logger.Info("http: TLS handshake error from 192.168.127.1:56479: EOF")
+	require.Empty(t, stderr.String())
+
+	logger.Info("http: TLS handshake error from 192.168.127.1:56479: unexpected EOF")
+	require.Contains(t, stderr.String(), "unexpected EOF")
+}
+
 func TestSlogHandlerWithoutAProviderWritesStderrOnly(t *testing.T) {
 	var stderr bytes.Buffer
 	logger := slog.New(newSlogHandler(&stderr, nil))

@@ -749,3 +749,70 @@ func TestCertManagerTickSurvivesVanishedCert(t *testing.T) {
 	require.NoError(t, m.tick(ctx), "a vanished object must not fail the poll")
 	require.Same(t, served, m.currentCert.Load(), "the previous certificate stays in service")
 }
+
+func TestCertStoreUndecryptableObjectTreatedAsAbsentAndOverwritten(t *testing.T) {
+	setCertTestEnv(t)
+	ctx := context.Background()
+	s3f := newFakeS3()
+
+	storeA := newCertStore(
+		testCfg,
+		s3f,
+		&dek{key: []byte("01234567890123456789012345678901")},
+		newTestTLSKey(t),
+		certTestBucket,
+		"enclave.test",
+	)
+	notAfter := time.Now().Add(42 * time.Hour).Truncate(time.Second)
+	certPEMA := issueTestCertWithKey(t, "enclave.test", notAfter, storeA.key)
+	_, err := storeA.SaveCert(ctx, certPEMA, "")
+	require.NoError(t, err)
+
+	keyB := newTestTLSKey(t)
+	storeB := newCertStore(
+		testCfg,
+		s3f,
+		&dek{key: []byte("abcdefghijklmnopqrstuvwxyz012345")},
+		keyB,
+		certTestBucket,
+		"enclave.test",
+	)
+
+	bundle, err := storeB.LoadCert(ctx)
+	require.NoError(t, err)
+	require.Nil(t, bundle)
+
+	certPEMB := issueTestCertWithKey(t, "enclave.test", notAfter, keyB)
+	savedB, err := storeB.SaveCert(ctx, certPEMB, "")
+	require.NoError(t, err)
+	require.NotEmpty(t, savedB.etag)
+
+	loadedB, err := storeB.LoadCert(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, loadedB)
+	require.Equal(t, savedB.etag, loadedB.etag)
+}
+
+func TestCertManagerRecoversFromUndecryptableStoredCert(t *testing.T) {
+	setCertTestEnv(t)
+	s3f := newFakeS3()
+
+	oldStore := newCertStore(
+		testCfg,
+		s3f,
+		&dek{key: []byte("01234567890123456789012345678901")},
+		newTestTLSKey(t),
+		certTestBucket,
+		"enclave.test",
+	)
+	notAfter := time.Now().Add(42 * time.Hour).Truncate(time.Second)
+	oldCertPEM := issueTestCertWithKey(t, "enclave.test", notAfter, oldStore.key)
+	_, err := oldStore.SaveCert(context.Background(), oldCertPEM, "")
+	require.NoError(t, err)
+
+	issuer := &fakeIssuer{t: t, cn: "enclave.test"}
+	m, _, err := tryNewCertTestManager(s3f, issuer)
+	require.NoError(t, err)
+	require.NotNil(t, m)
+	require.Equal(t, 1, issuer.calls, "should issue new cert to replace undecryptable one")
+}

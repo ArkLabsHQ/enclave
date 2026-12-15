@@ -140,6 +140,7 @@ type migrator struct {
 	generations     *ttlCache[*MigrationGeneration]
 	genesisInfo     *ttlCache[*GenesisInfo]     // one entry: one genesis per boot
 	migrationStatus *ttlCache[*MigrationStatus] // one entry: it scans its own log
+	candidateInfo   *ttlCache[*CandidateInfo]   // one entry: the predecessor the image names
 
 	answeredChallenge string
 	s3                S3API
@@ -191,6 +192,7 @@ func newMigrator(
 		generations:     newTTLCache[*MigrationGeneration](migrationReadCacheEntries),
 		genesisInfo:     newTTLCache[*GenesisInfo](1),
 		migrationStatus: newTTLCache[*MigrationStatus](1),
+		candidateInfo:   newTTLCache[*CandidateInfo](1),
 	}, nil
 }
 
@@ -253,19 +255,24 @@ func (m *migrator) GenesisInfo(ctx context.Context) *GenesisInfo {
 	return info
 }
 
+// CandidateInfo is reused for the read TTL: a candidate serves /info for the whole cooldown.
 func (m *migrator) CandidateInfo(ctx context.Context) (*CandidateInfo, error) {
 	// Report only the configured predecessor's handoff.
-	head, err := m.intent.Head(ctx, strings.ToLower(m.cfg.PreviousPCR0))
-	if err != nil || head == nil || head.Action != migrationIntentRequested ||
-		!strings.EqualFold(head.TargetPCR0, m.pcr0) {
-		return nil, err
-	}
+	predecessorPCR0 := strings.ToLower(m.cfg.PreviousPCR0)
+	return m.candidateInfo.get(ctx, predecessorPCR0,
+		func(ctx context.Context) (*CandidateInfo, time.Duration, error) {
+			head, err := m.intent.Head(ctx, predecessorPCR0)
+			if err != nil || head == nil || head.Action != migrationIntentRequested ||
+				!strings.EqualFold(head.TargetPCR0, m.pcr0) {
+				return nil, m.cfg.MigrationReadTTL, err
+			}
 
-	publishedAt := head.PublishedAt
-	return &CandidateInfo{
-		AwaitingHandoffFrom: head.SourcePCR0,
-		RequestedAt:         &publishedAt,
-	}, nil
+			publishedAt := head.PublishedAt
+			return &CandidateInfo{
+				AwaitingHandoffFrom: head.SourcePCR0,
+				RequestedAt:         &publishedAt,
+			}, m.cfg.MigrationReadTTL, nil
+		})
 }
 
 // MigrationStatus is the served status, reused for the read TTL so a flood cannot scan per request.

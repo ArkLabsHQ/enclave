@@ -393,6 +393,7 @@ func TestConfigureEnclaveInfoHandlerReusesTheScannedStatus(t *testing.T) {
 	m := &migrator{
 		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
 		migrationStatus: newTTLCache[*MigrationStatus](1),
+		candidateInfo:   newTTLCache[*CandidateInfo](1),
 	}
 	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: NewRuntimeState()}
 	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))

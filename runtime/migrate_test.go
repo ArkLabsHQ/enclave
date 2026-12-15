@@ -1015,7 +1015,10 @@ func TestInboundIntentIsReported(t *testing.T) {
 	require.NoError(t, err)
 
 	candidate := func(pcr0, previous string) *migrator {
-		return &migrator{cfg: successorTestCfg(previous), pcr0: pcr0, intent: fx.log}
+		return &migrator{
+			cfg: successorTestCfg(previous), pcr0: pcr0, intent: fx.log,
+			candidateInfo: newTTLCache[*CandidateInfo](1),
+		}
 	}
 
 	t.Run("a candidate can see who is offering it a handoff", func(t *testing.T) {

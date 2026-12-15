@@ -199,6 +199,63 @@ func TestMigratorMigrationStatus(t *testing.T) {
 	})
 }
 
+// A cached scan must not freeze the attested abort window past the handoff's eligibility.
+func TestMigrationStatusMeasuresTheCooldownOnEveryRead(t *testing.T) {
+	source := strings.Repeat("ab", 48)
+	target := strings.Repeat("cd", 48)
+	passed := time.Now().Add(-time.Second)
+	running := time.Now().Add(30 * time.Second)
+
+	for _, tc := range []struct {
+		name   string
+		cached MigrationStatus
+		want   MigrationStatus
+	}{
+		{
+			name: "a cooldown that ran out since the scan is served as eligible",
+			cached: MigrationStatus{
+				State: migrationStateCoolingDown, TargetPCR0: target,
+				EligibleAt: &passed, RemainingSeconds: 30,
+			},
+			want: MigrationStatus{
+				State: migrationStateEligible, TargetPCR0: target, EligibleAt: &passed,
+			},
+		},
+		{
+			name: "a running cooldown counts down from the scan",
+			cached: MigrationStatus{
+				State: migrationStateCoolingDown, TargetPCR0: target,
+				EligibleAt: &running, RemainingSeconds: 300,
+			},
+			want: MigrationStatus{
+				State: migrationStateCoolingDown, TargetPCR0: target,
+				EligibleAt: &running, RemainingSeconds: 30,
+			},
+		},
+		{
+			name:   "a finalised handoff is served as scanned",
+			cached: MigrationStatus{State: migrationStateFinalised, TargetPCR0: target},
+			want:   MigrationStatus{State: migrationStateFinalised, TargetPCR0: target},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &migrator{
+				cfg: testCfg, pcr0: source,
+				migrationStatus: newTTLCache[*MigrationStatus](1),
+			}
+			cached := tc.cached
+			m.migrationStatus.store(source, &cached, time.Minute)
+
+			served, err := m.MigrationStatus(context.Background())
+
+			require.NoError(t, err)
+			require.Equal(t,
+				[]MigrationStatus{tc.want, tc.cached}, []MigrationStatus{*served, cached},
+				"served as measured now, with the shared cached status left as scanned")
+		})
+	}
+}
+
 func TestAwaitCandidateHandoffWaitsOnAmbiguousIntent(t *testing.T) {
 	fx, m := newCandidateMigrator(t)
 	predecessor := mustDecodeHex(t, handoffPredecessorPCR0)

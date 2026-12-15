@@ -275,13 +275,18 @@ func (m *migrator) CandidateInfo(ctx context.Context) (*CandidateInfo, error) {
 		})
 }
 
-// MigrationStatus is the served status, reused for the read TTL so a flood cannot scan per request.
+// MigrationStatus is the served status: its scan is reused for the read TTL so a flood cannot
+// scan per request, but its cooldown is measured on every read.
 func (m *migrator) MigrationStatus(ctx context.Context) (*MigrationStatus, error) {
-	return m.migrationStatus.get(ctx, m.pcr0,
+	scanned, err := m.migrationStatus.get(ctx, m.pcr0,
 		func(ctx context.Context) (*MigrationStatus, time.Duration, error) {
 			status, err := m.scanMigrationStatus(ctx)
 			return status, m.cfg.MigrationReadTTL, err
 		})
+	if err != nil {
+		return nil, err
+	}
+	return m.measureCooldown(scanned), nil
 }
 
 // scanMigrationStatus reads the intent log uncached, so a handoff is never decided on a stale scan.
@@ -320,15 +325,26 @@ func (m *migrator) scanMigrationStatus(ctx context.Context) (*MigrationStatus, e
 
 	eligibleAt := head.PublishedAt.Add(m.cfg.MigrationCooldown)
 	status.EligibleAt = &eligibleAt
-	remaining := time.Until(eligibleAt)
+	return m.measureCooldown(status), nil
+}
+
+// measureCooldown returns a copy of a pending status with its cooldown measured now, leaving a
+// cached status untouched; a status with no pending request is returned as it is.
+func (m *migrator) measureCooldown(status *MigrationStatus) *MigrationStatus {
+	if status.EligibleAt == nil {
+		return status
+	}
+	measured := *status
+	remaining := time.Until(*status.EligibleAt)
 	// Zero cooldown ignores clock skew.
 	if m.cfg.MigrationCooldown == 0 || remaining <= 0 {
-		status.State = migrationStateEligible
-		return status, nil
+		measured.State = migrationStateEligible
+		measured.RemainingSeconds = 0
+		return &measured
 	}
-	status.State = migrationStateCoolingDown
-	status.RemainingSeconds = int(math.Ceil(remaining.Seconds()))
-	return status, nil
+	measured.State = migrationStateCoolingDown
+	measured.RemainingSeconds = int(math.Ceil(remaining.Seconds()))
+	return &measured
 }
 
 // Challenges are coordinated through SSM; candidates attest their own PCR0.

@@ -136,9 +136,11 @@ type migrator struct {
 
 	snapshot atomic.Pointer[Snapshot]
 
-	kmsAPI      KMSAPI // reads the key states /enclave/v1/info and /migration report
-	generations *ttlCache[*MigrationGeneration]
-	genesisInfo *ttlCache[*GenesisInfo] // one entry: one genesis per boot
+	kmsAPI          KMSAPI // reads the key states /enclave/v1/info and /migration report
+	generations     *ttlCache[*MigrationGeneration]
+	genesisInfo     *ttlCache[*GenesisInfo]     // one entry: one genesis per boot
+	migrationStatus *ttlCache[*MigrationStatus] // one entry: it scans its own log
+	candidateInfo   *ttlCache[*CandidateInfo]   // one entry: the predecessor the image names
 
 	answeredChallenge string
 	s3                S3API
@@ -180,15 +182,17 @@ func newMigrator(
 		return nil, err
 	}
 	return &migrator{
-		cfg:         cfg,
-		nsm:         nsm,
-		pcr0:        hex.EncodeToString(pcr0),
-		ssm:         ssm,
-		intent:      intent,
-		s3:          s3,
-		bucket:      migrationIntentBucketName,
-		generations: newTTLCache[*MigrationGeneration](migrationReadCacheEntries),
-		genesisInfo: newTTLCache[*GenesisInfo](1),
+		cfg:             cfg,
+		nsm:             nsm,
+		pcr0:            hex.EncodeToString(pcr0),
+		ssm:             ssm,
+		intent:          intent,
+		s3:              s3,
+		bucket:          migrationIntentBucketName,
+		generations:     newTTLCache[*MigrationGeneration](migrationReadCacheEntries),
+		genesisInfo:     newTTLCache[*GenesisInfo](1),
+		migrationStatus: newTTLCache[*MigrationStatus](1),
+		candidateInfo:   newTTLCache[*CandidateInfo](1),
 	}, nil
 }
 
@@ -251,22 +255,42 @@ func (m *migrator) GenesisInfo(ctx context.Context) *GenesisInfo {
 	return info
 }
 
+// CandidateInfo is reused for the read TTL: a candidate serves /info for the whole cooldown.
 func (m *migrator) CandidateInfo(ctx context.Context) (*CandidateInfo, error) {
 	// Report only the configured predecessor's handoff.
-	head, err := m.intent.Head(ctx, strings.ToLower(m.cfg.PreviousPCR0))
-	if err != nil || head == nil || head.Action != migrationIntentRequested ||
-		!strings.EqualFold(head.TargetPCR0, m.pcr0) {
-		return nil, err
-	}
+	predecessorPCR0 := strings.ToLower(m.cfg.PreviousPCR0)
+	return m.candidateInfo.get(ctx, predecessorPCR0,
+		func(ctx context.Context) (*CandidateInfo, time.Duration, error) {
+			head, err := m.intent.Head(ctx, predecessorPCR0)
+			if err != nil || head == nil || head.Action != migrationIntentRequested ||
+				!strings.EqualFold(head.TargetPCR0, m.pcr0) {
+				return nil, m.cfg.MigrationReadTTL, err
+			}
 
-	publishedAt := head.PublishedAt
-	return &CandidateInfo{
-		AwaitingHandoffFrom: head.SourcePCR0,
-		RequestedAt:         &publishedAt,
-	}, nil
+			publishedAt := head.PublishedAt
+			return &CandidateInfo{
+				AwaitingHandoffFrom: head.SourcePCR0,
+				RequestedAt:         &publishedAt,
+			}, m.cfg.MigrationReadTTL, nil
+		})
 }
 
+// MigrationStatus is the served status: its scan is reused for the read TTL so a flood cannot
+// scan per request, but its cooldown is measured on every read.
 func (m *migrator) MigrationStatus(ctx context.Context) (*MigrationStatus, error) {
+	scanned, err := m.migrationStatus.get(ctx, m.pcr0,
+		func(ctx context.Context) (*MigrationStatus, time.Duration, error) {
+			status, err := m.scanMigrationStatus(ctx)
+			return status, m.cfg.MigrationReadTTL, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	return m.measureCooldown(scanned), nil
+}
+
+// scanMigrationStatus reads the intent log uncached, so a handoff is never decided on a stale scan.
+func (m *migrator) scanMigrationStatus(ctx context.Context) (*MigrationStatus, error) {
 	state, _, err := m.intent.scanIntents(ctx, m.pcr0)
 	if err != nil {
 		return nil, err
@@ -301,15 +325,26 @@ func (m *migrator) MigrationStatus(ctx context.Context) (*MigrationStatus, error
 
 	eligibleAt := head.PublishedAt.Add(m.cfg.MigrationCooldown)
 	status.EligibleAt = &eligibleAt
-	remaining := time.Until(eligibleAt)
+	return m.measureCooldown(status), nil
+}
+
+// measureCooldown returns a copy of a pending status with its cooldown measured now, leaving a
+// cached status untouched; a status with no pending request is returned as it is.
+func (m *migrator) measureCooldown(status *MigrationStatus) *MigrationStatus {
+	if status.EligibleAt == nil {
+		return status
+	}
+	measured := *status
+	remaining := time.Until(*status.EligibleAt)
 	// Zero cooldown ignores clock skew.
 	if m.cfg.MigrationCooldown == 0 || remaining <= 0 {
-		status.State = migrationStateEligible
-		return status, nil
+		measured.State = migrationStateEligible
+		measured.RemainingSeconds = 0
+		return &measured
 	}
-	status.State = migrationStateCoolingDown
-	status.RemainingSeconds = int(math.Ceil(remaining.Seconds()))
-	return status, nil
+	measured.State = migrationStateCoolingDown
+	measured.RemainingSeconds = int(math.Ceil(remaining.Seconds()))
+	return &measured
 }
 
 // Challenges are coordinated through SSM; candidates attest their own PCR0.
@@ -489,7 +524,7 @@ func (m *migrator) advanceMigration(ctx context.Context) error {
 	}
 	defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
 
-	status, err := m.MigrationStatus(ctx)
+	status, err := m.scanMigrationStatus(ctx)
 	if err != nil {
 		return err
 	}
@@ -753,7 +788,7 @@ func (m *migrator) abortedTarget(ctx context.Context, targets ...string) (string
 }
 
 func (m *migrator) eligibleHandOff(ctx context.Context) (*MigrationStatus, error) {
-	status, err := m.MigrationStatus(ctx)
+	status, err := m.scanMigrationStatus(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve migration intent: %w", err)
 	}

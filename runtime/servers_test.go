@@ -386,6 +386,40 @@ func TestConfigureEnclaveInfoHandler(t *testing.T) {
 	require.NotContains(t, got, "attestation_pubkey")
 }
 
+// The endpoint is unauthenticated, so it must not scan the intent log per request.
+func TestConfigureEnclaveInfoHandlerReusesTheScannedStatus(t *testing.T) {
+	ctx := context.Background()
+	fx := newMigrationIntentFixture(t)
+	m := &migrator{
+		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
+		migrationStatus: newTTLCache[*MigrationStatus](1),
+		candidateInfo:   newTTLCache[*CandidateInfo](1),
+	}
+	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: NewRuntimeState()}
+	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))
+	serve := func(t *testing.T) *MigrationStatus {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
+		require.Equal(t, http.StatusOK, rr.Code)
+		var got RuntimeInfo
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+		return got.Migration
+	}
+	quiet := &MigrationStatus{State: migrationStateNone, SourcePCR0: fx.source}
+
+	require.Equal(t, quiet, serve(t))
+
+	_, err := fx.log.Request(ctx, fx.source, strings.Repeat("cd", 48))
+	require.NoError(t, err)
+
+	require.Equal(t, quiet, serve(t), "a request recorded within the TTL is not served yet")
+	live, err := m.scanMigrationStatus(ctx)
+	require.NoError(t, err)
+	require.Equal(t, migrationStateCoolingDown, live.State,
+		"the state machine must still read the log uncached")
+}
+
 func TestConfigureEnclaveInfoHandlerReportsInboundHandoff(t *testing.T) {
 	requestedAt := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	rt := NewRuntimeState()

@@ -245,9 +245,6 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 
 		migrationStatus, err := migrator.MigrationStatus(r.Context())
 		if err != nil {
-			// An S3 or SSM error names the namespace and app the bucket's digest
-			// hides, and this endpoint is public: the detail goes to the log the
-			// operator reads, and the caller gets the status code alone.
 			slog.Warn("could not read migration status", "error", err)
 			http.Error(w, "could not read migration status", migrationHTTPStatus(err))
 			return

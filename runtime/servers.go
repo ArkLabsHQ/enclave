@@ -108,7 +108,15 @@ func SetupHttpServers(
 	http.DefaultTransport.(*http.Transport).MaxIdleConnsPerHost = 500
 	http.DefaultTransport.(*http.Transport).MaxIdleConns = 500
 
-	revProxy := httputil.NewSingleHostReverseProxy(cfg.AppWebSrv)
+	revProxy := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			// Pass the query as sent; Go would drop parts it cannot parse.
+			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			r.SetURL(cfg.AppWebSrv)
+			r.Out.Host = r.In.Host // the app keeps seeing the host the client asked for
+			r.SetXForwarded()
+		},
+	}
 	revProxy.BufferPool = nitriding.NewBufPool()
 	revProxy.Transport = upstreamTransport(cfg.UpstreamProtocol)
 	if cfg.ExportTraces {
@@ -234,7 +242,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 	info := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		migrationStatus, err := migrator.ServedMigrationStatus(r.Context())
+		migrationStatus, err := migrator.MigrationStatus(r.Context())
 		if err != nil {
 			http.Error(w, fmt.Sprintf("failed to get migration status: %v", err),
 				migrationHTTPStatus(err))
@@ -269,7 +277,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 			Migration:                migrationStatus,
 			UpstreamApp:              s.rt.UpstreamAppInfo(),
 			KMSKeyLocked:             s.cfg.KMSLocked,
-			Genesis:                  migrator.Genesis(r.Context()),
+			Genesis:                  migrator.GenesisInfo(r.Context()),
 		})
 	}
 	// Signed on request like application responses, once the signing key exists.
@@ -826,4 +834,9 @@ func (w *statusWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// Unwrap exposes the real writer, so a proxied upgrade can still hijack the socket.
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }

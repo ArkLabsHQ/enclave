@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/ArkLabsHQ/enclave/internal/signing"
+	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/hf/nsm/request"
 	"github.com/hf/nsm/response"
 	"github.com/stretchr/testify/require"
@@ -55,18 +57,12 @@ func (m *migrationControlMigrator) AwaitCandidateHandoff(context.Context) error 
 
 func (m *migrationControlMigrator) SetSnapshot(Snapshot) {}
 
-func (m *migrationControlMigrator) Genesis(context.Context) *GenesisInfo { return nil }
+func (m *migrationControlMigrator) GenesisInfo(context.Context) *GenesisInfo { return nil }
 
 func (m *migrationControlMigrator) CurrentPCR0() string { return "" }
 
 func (m *migrationControlMigrator) PreviousPCR0Info(context.Context) (*PreviousPCR0Info, error) {
 	return m.previous, m.previousErr
-}
-
-func (m *migrationControlMigrator) ServedMigrationStatus(
-	ctx context.Context,
-) (*MigrationStatus, error) {
-	return m.MigrationStatus(ctx)
 }
 
 func (m *migrationControlMigrator) MigrationStatus(context.Context) (*MigrationStatus, error) {
@@ -324,9 +320,8 @@ func TestConfigureEnclaveInfoHandler(t *testing.T) {
 	nsm := &nsmW{nsm: newFakeNSM(t).withPCRs(map[uint][]byte{
 		0: bytes.Repeat([]byte{0xab}, 48),
 	})}
-	auditor := newKeyAuditor(newFakeKMS(), migrationReadTTL)
 	migrator, err := NewMigrator(
-		testCfg, nsm, ssm, newFakeS3(), auditor, migrationIntentTestBucket,
+		testCfg, nsm, ssm, newFakeS3(), newFakeKMS(), migrationIntentTestBucket,
 	)
 	require.NoError(t, err)
 	migrator.SetSnapshot(Snapshot{
@@ -379,7 +374,7 @@ func TestConfigureEnclaveInfoHandler(t *testing.T) {
 		predecessorPCR0: "previous", transitionReceipt: "attestation",
 		genesisPCR0: wantGenesis.PCR0, genesisKMSKeyID: wantGenesis.Key.ID,
 	})
-	auditor.readings.store(wantGenesis.Key.ID, wantGenesis.Key)
+	genesisInfoOf(migrator).store(wantGenesis.PCR0, wantGenesis, migrationReadTTL)
 	require.JSONEq(t, want(t, runtimeStatusStarting, wantGenesis), string(serve(t)))
 
 	rt.NotifyReady()
@@ -397,8 +392,7 @@ func TestConfigureEnclaveInfoHandlerReusesTheScannedStatus(t *testing.T) {
 	fx := newMigrationIntentFixture(t)
 	m := &migrator{
 		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
-		keyAuditor:   newKeyAuditor(newFakeKMS(), migrationReadTTL),
-		servedStatus: newTTLCache[*MigrationStatus](migrationReadTTL, 1),
+		migrationStatus: newTTLCache[*MigrationStatus](1),
 	}
 	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: NewRuntimeState()}
 	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))
@@ -419,7 +413,7 @@ func TestConfigureEnclaveInfoHandlerReusesTheScannedStatus(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, quiet, serve(t), "a request recorded within the TTL is not served yet")
-	live, err := m.MigrationStatus(ctx)
+	live, err := m.scanMigrationStatus(ctx)
 	require.NoError(t, err)
 	require.Equal(t, migrationStateCoolingDown, live.State,
 		"the state machine must still read the log uncached")
@@ -467,7 +461,7 @@ func TestConfigureEnclaveInfoHandlerReportsInboundHandoff(t *testing.T) {
 	require.Nil(t, got.Candidate, "only a candidate reports an inbound handoff")
 }
 
-// A KMS that answers nothing must cost the endpoint nothing.
+// A KMS that answers nothing must cost the endpoint nothing, and is asked again soon.
 func TestConfigureEnclaveInfoHandlerServesUnknownGenesisKey(t *testing.T) {
 	kms := newFakeKMS()
 	kms.describeErr = errors.New("kms unreachable")
@@ -482,6 +476,8 @@ func TestConfigureEnclaveInfoHandlerServesUnknownGenesisKey(t *testing.T) {
 	var got RuntimeInfo
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
 	require.Equal(t, keyStateUnknown, got.Genesis.Key.State)
+	expires := genesisInfoOf(m).entries[strings.Repeat("cd", 48)].expires
+	require.WithinDuration(t, time.Now().Add(unknownKeyStateTTL), expires, time.Second)
 }
 
 func enclaveInfoTestServer(t *testing.T, kms KMSAPI) (*servers, Migrator) {
@@ -496,8 +492,7 @@ func enclaveInfoTestServer(t *testing.T, kms KMSAPI) (*servers, Migrator) {
 		0: bytes.Repeat([]byte{0xab}, 48),
 	})}
 	migrator, err := NewMigrator(
-		testCfg, nsm, NewSSM(&fakeSSM{}), newFakeS3(),
-		newKeyAuditor(kms, migrationReadTTL), migrationIntentTestBucket,
+		testCfg, nsm, NewSSM(&fakeSSM{}), newFakeS3(), kms, migrationIntentTestBucket,
 	)
 	require.NoError(t, err)
 	return s, migrator
@@ -691,6 +686,99 @@ func TestExternalMuxSeparatesRuntimeAndApplicationRoutes(t *testing.T) {
 	})
 }
 
+func TestProxiedRequestCarriesTheHTTPSScheme(t *testing.T) {
+	var scheme string
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scheme = r.Header.Get("X-Forwarded-Proto")
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	// An https target marks the request as arriving over TLS, as the public listener's do.
+	r := httptest.NewRequest(http.MethodGet, "https://enclave.test/anything", nil)
+	r.Header.Set("X-Forwarded-Proto", "http")
+	rr := httptest.NewRecorder()
+	s.em.ServeHTTP(rr, r)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, "https", scheme)
+}
+
+// A query part Go cannot parse, such as one with a semicolon, still reaches the application.
+func TestProxiedRequestKeepsTheQueryAsSent(t *testing.T) {
+	var query string
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	r := httptest.NewRequest(http.MethodGet, "https://enclave.test/search?q=a;b&limit=10", nil)
+	rr := httptest.NewRecorder()
+	s.em.ServeHTTP(rr, r)
+
+	require.Equal(t, []any{http.StatusOK, "q=a;b&limit=10"}, []any{rr.Code, query})
+}
+
+// An upgrade needs the client's socket, so the response wrappers the public
+// handler adds must not hide http.Hijacker from the proxy.
+func TestProxiedUpgradeReachesTheClientSocket(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	// The real public handler, so every wrapper it installs is in the way.
+	public := httptest.NewServer(s.ext.Handler)
+	defer public.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(public.URL, "http://"))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err = conn.Write([]byte("GET /ws HTTP/1.1\r\nHost: enclave.test\r\n" +
+		"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	require.NoError(t, err)
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err)
+
+	require.Equal(t, "HTTP/1.1 101 Switching Protocols\r\n", status)
+}
+
 type recordedSpans struct {
 	spans []sdktrace.ReadOnlySpan
 }
@@ -813,8 +901,7 @@ func TestRuntimeSpans(t *testing.T) {
 		require.Equal(t, proxy.SpanContext().TraceID(), upstream.SpanContext().TraceID())
 		require.Equal(t, proxy.SpanContext().SpanID(), upstream.Parent().SpanID())
 
-		require.Equal(
-			t,
+		require.Equal(t,
 			"00-"+upstream.SpanContext().TraceID().String()+"-"+
 				upstream.SpanContext().SpanID().String()+"-01",
 			received.Get("Traceparent"),
@@ -1341,17 +1428,11 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	ancestorPublished := time.Now().Add(-time.Hour).UTC()
 	fx.s3.putRawObjectAt(migrationIntentObjectKey(ancestor, 1), ancestorRecord, ancestorPublished)
 
+	kms := newFakeKMS()
 	m := &migrator{
-		cfg:        fx.log.cfg,
-		intent:     fx.log,
-		pcr0:       fx.source,
-		bucket:     fx.log.bucket,
-		keyAuditor: newKeyAuditor(newFakeKMS(), migrationReadTTL),
-		generations: newTTLCache[*MigrationGeneration](
-			migrationReadTTL,
-			migrationReadCacheEntries,
-		),
-		servedStatus: newTTLCache[*MigrationStatus](migrationReadTTL, 1),
+		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
+		kmsAPI:      kms,
+		generations: newTTLCache[*MigrationGeneration](migrationReadCacheEntries),
 	}
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, ed25519.SeedSize))
 	attData := &AttestationData{}
@@ -1435,11 +1516,9 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 		handoffPublished := time.Now().Add(-time.Minute).UTC()
 		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
 			finalisationRecord, handoffPublished)
-		audit := migration.KMSKeyStatus{
-			ID: targetKMSKeyID, State: keyStatePendingDeletion,
-			CheckedAt: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC),
+		kms.keyStates = map[string]*kmstypes.KeyMetadata{
+			targetKMSKeyID: {KeyState: kmstypes.KeyStatePendingDeletion},
 		}
-		m.keyAuditor.readings.store(audit.ID, audit)
 		serve := func(t *testing.T) MigrationGeneration {
 			t.Helper()
 			rr := httptest.NewRecorder()
@@ -1450,18 +1529,42 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
 			return got
 		}
+		got := serve(t)
+		require.Len(t, got.Records, 1)
+		// checked_at is when the log was read.
+		checkedAt := got.Records[0].Key.CheckedAt
+		require.WithinDuration(t, time.Now(), checkedAt, time.Minute)
 		want := MigrationGeneration{
 			PCR0: targetPCR0,
-			Records: []migration.Record{
-				{PublishedAt: handoffPublished, Object: finalisationRecord, Key: &audit},
-			},
+			Records: []migration.Record{{
+				PublishedAt: handoffPublished, Object: finalisationRecord,
+				Key: &migration.KMSKeyStatus{
+					ID: targetKMSKeyID, State: keyStatePendingDeletion, CheckedAt: checkedAt,
+				},
+			}},
 		}
 
-		require.Equal(t, want, serve(t))
+		require.Equal(t, want, got)
 		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 3),
 			fx.object(t, 3, migrationIntentRequested, fx.source, fx.log.bucket,
 				mustDecodeHex(t, targetPCR0)), time.Now())
 		require.Equal(t, want, serve(t), "a record written within the TTL is not served yet")
+	})
+
+	// An unknown key state is usually a failed read, not an answer.
+	t.Run("a log with an unknown key state is reused briefly", func(t *testing.T) {
+		targetPCR0 := strings.Repeat("9a", 48)
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
+			fx.finalised(t, 2, fx.handoff(t, strings.Repeat("bc", 48), "unreadable-key")),
+			time.Now().UTC())
+		kms.describeErr = errors.New("kms unreachable")
+		t.Cleanup(func() { kms.describeErr = nil })
+
+		_, err := m.MigrationGeneration(ctx, targetPCR0)
+		require.NoError(t, err)
+
+		require.WithinDuration(t, time.Now().Add(unknownKeyStateTTL),
+			m.generations.entries[targetPCR0].expires, time.Second)
 	})
 
 	// A candidate has no signing key yet, so it refuses signed requests.
@@ -1540,3 +1643,6 @@ func TestMetricsMiddleware(t *testing.T) {
 		})
 	}
 }
+
+// genesisInfoOf is the genesis cache NewMigrator built for m.
+func genesisInfoOf(m Migrator) *ttlCache[*GenesisInfo] { return m.(*migrator).genesisInfo }

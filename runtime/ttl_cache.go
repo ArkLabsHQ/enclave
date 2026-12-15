@@ -11,9 +11,8 @@ import (
 // ttlCacheLoadTimeout bounds a shared load, which no single caller's context ends.
 const ttlCacheLoadTimeout = 30 * time.Second
 
-// ttlCache keeps loaded values for ttl and loads each key once at a time.
+// ttlCache keeps each loaded value as long as its load says, loading each key once at a time.
 type ttlCache[V any] struct {
-	ttl         time.Duration
 	maxEntries  int
 	loadTimeout time.Duration
 	loads       singleflight.Group
@@ -27,11 +26,9 @@ type ttlCacheEntry[V any] struct {
 	expires time.Time
 }
 
-// get serves key's unexpired value, or loads it. load says whether its value may
-// be cached; errors never are, and an expired value is never served. A caller
-// stops waiting when ctx ends; the shared load runs on for up to loadTimeout.
+// get serves key's unexpired value, or loads it and keeps it as long as load says.
 func (c *ttlCache[V]) get(
-	ctx context.Context, key string, load func(context.Context) (V, bool, error),
+	ctx context.Context, key string, load func(context.Context) (V, time.Duration, error),
 ) (V, error) {
 	var zero V
 	if value, ok := c.unexpired(key); ok {
@@ -41,12 +38,12 @@ func (c *ttlCache[V]) get(
 		// Callers share the load, so one caller's cancellation must not fail the rest.
 		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.loadTimeout)
 		defer cancel()
-		value, cacheable, err := load(loadCtx)
+		value, ttl, err := load(loadCtx)
 		if err != nil {
 			return nil, err
 		}
-		if cacheable {
-			c.store(key, value)
+		if ttl > 0 {
+			c.store(key, value, ttl)
 		}
 		return value, nil
 	})
@@ -78,8 +75,8 @@ func (c *ttlCache[V]) unexpired(key string) (V, bool) {
 	return entry.value, true
 }
 
-// store keeps value unless the cache is full of unexpired entries.
-func (c *ttlCache[V]) store(key string, value V) {
+// store keeps value for ttl unless the cache is full of unexpired entries.
+func (c *ttlCache[V]) store(key string, value V, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
@@ -93,12 +90,12 @@ func (c *ttlCache[V]) store(key string, value V) {
 	if len(c.entries) >= c.maxEntries {
 		return
 	}
-	c.entries[key] = ttlCacheEntry[V]{value: value, expires: now.Add(c.ttl)}
+	c.entries[key] = ttlCacheEntry[V]{value: value, expires: now.Add(ttl)}
 }
 
-func newTTLCache[V any](ttl time.Duration, maxEntries int) *ttlCache[V] {
+func newTTLCache[V any](maxEntries int) *ttlCache[V] {
 	return &ttlCache[V]{
-		ttl: ttl, maxEntries: maxEntries, loadTimeout: ttlCacheLoadTimeout,
+		maxEntries: maxEntries, loadTimeout: ttlCacheLoadTimeout,
 		entries: map[string]ttlCacheEntry[V]{},
 	}
 }

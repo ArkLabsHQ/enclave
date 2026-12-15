@@ -357,7 +357,7 @@ to 24 hours in both modes. Set `ENCLAVE_VERIFY_CLOCK_SOURCE` and
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ENCLAVE_APP_PORT` | `7074` | Port the application listens on. |
+| `ENCLAVE_APP_PORT` | `7074` | Port the application listens on. A port the runtime itself listens on is rejected, since the public proxy forwards to this port. |
 | `ENCLAVE_UPSTREAM` | `auto` | Runtime-to-application HTTP version. `h1` pins HTTP/1.1, `h2c` pins HTTP/2 cleartext and is required for gRPC, `auto` matches the inbound request. |
 | `ENCLAVE_FQDN` | `localhost` | Hostname for the TLS certificate. |
 | `ENCLAVE_VIPROXY_IN_ADDRS` | `127.0.0.1:80` | IMDS forwarder listen address. |
@@ -409,6 +409,7 @@ is disabled; the boot fails without it.
 | Variable | Default | Purpose |
 |---|---|---|
 | `ENCLAVE_MIGRATION_COOLDOWN` | `24h` | Overrides the wait between a candidate's attestation being adopted and the handoff committing: the abort window. Can be set in either production or dev mode; unset defaults to 24 hours in both. Must parse as a duration and must not be negative; an explicit `0s` disables the wait. EIF-baked, never read from the SSM overlay. |
+| `ENCLAVE_MIGRATION_READ_TTL` | `1m` | How long `/enclave/v1/migration` logs and KMS key states are reused before they are read again; see [Key audit](#key-audit). Must parse as a positive duration; one below `1s` is raised to `1s`, and one above `10m` capped to `10m`, with a warning. SSM-overridable within the same bounds, so served state may be up to `10m` old whatever the image sets. |
 | `ENCLAVE_LOG_SHIP_INTERVAL` | `10s` | Export cadence for the runtime's own logs, spans and metrics. The application's cadence is its own exporter's. |
 | `ENCLAVE_LOG_RETENTION_DAYS` | `30` | Retention applied to created log groups. |
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required | Child environment variable that receives the OTLP/HTTP base URL. Must be set in the image. SSM-overridable. |
@@ -679,7 +680,7 @@ passes the final application port to the child as described in
 
 | Parameter under `/<namespace>/<app>/enclave/env/` | Purpose |
 |---|---|
-| `ENCLAVE_APP_PORT` | Application listen port and runtime proxy target port. |
+| `ENCLAVE_APP_PORT` | Application listen port and runtime proxy target port. An overlay naming a port the runtime owns is refused, so it cannot aim the public proxy at a runtime listener or at the host behind the IMDS forwarder. |
 | `ENCLAVE_FQDN` | Certificate hostname. |
 | `ENCLAVE_USE_ACME` | `true` switches from self-signed to ACME. |
 | `ENCLAVE_ACME_DIRECTORY` | `letsencrypt-staging` or an `https://` directory URL. |
@@ -687,6 +688,7 @@ passes the final application port to the child as described in
 | `ENCLAVE_ACME_CA` | PEM CA bundle for a private ACME server. |
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required name of the child's OTLP endpoint variable. |
 | `ENCLAVE_OTEL_TOKEN_ENV` | Required name of the child's OTLP bearer-token variable. |
+| `ENCLAVE_MIGRATION_READ_TTL` | How long served intent logs and key states are reused; a positive duration, held between `1s` and `10m`. Anything else fails the boot. |
 
 `ENCLAVE_FQDN` and the four ACME settings start with their baked values, which
 the overlay may replace; `ENCLAVE_FQDN` defaults to `localhost` and ACME to off.
@@ -789,7 +791,7 @@ preflight to any path in that namespace is answered `204` by the runtime.
 | GET | `/enclave/v1/info` | none | Version, `status` (`candidate` until state is obtained, `starting` until the application has been started, then `ready`; `failed` with status 503 and an `error` when the boot stops at the permission preflight or telemetry, naming the missing grants for the preflight), for a candidate the predecessor offering it a handoff, PCR0, the predecessor PCR0 measured into the image, with its attestation once an adopted snapshot is published, migration status, application status, and `genesis`: the first generation's PCR0 and the state of its KMS key; see [Key audit](#key-audit). Signed on request; see [Signed responses](#signed-responses). |
 | GET | `/enclave/v1/migration?pcr0=<96 hex>` | none | The migration intent log written by `pcr0`, this enclave's by default, so third parties can verify each request and handoff; see [Verifying a migration](#verifying-a-migration). Each record is the intent object exactly as stored in the intent bucket, with the time S3 published it; attestations are left for verifiers to check. A handoff's record also carries `key`, the state of the KMS key it created; see [Key audit](#key-audit). `pcr0` is accepted in either case; `400` unless it is 96 hex characters. Signed on request; see [Signed responses](#signed-responses). |
 | GET | `/health` | none | `{"status":"ready"}` once the application has been started, `{"status":"initializing"}` with status 503 before, and `{"status":"upstream_exited"}` with status 503 after the application process exits. |
-| any | unmatched paths outside the `/enclave` namespace | none | Reverse-proxied to the application. `503` until the application has been started, so always on a candidate. |
+| any | unmatched paths outside the `/enclave` namespace | none | Reverse-proxied to the application with `X-Forwarded-Proto: https`, replacing any value the client sent. `503` until the application has been started, so always on a candidate. |
 
 Telemetry is forwarded, never stored. The OTLP forwarders live on the internal
 listener only, since they sign with the instance role, and nothing is read back
@@ -942,8 +944,12 @@ deletes it. Each key is reported as `key: {id, state, checked_at}`:
 `deleted`, so a permissions failure or a KMS outage can never be read as proof
 that a retired generation was retired.
 
-A state is read from KMS when asked for and reused for a minute; `checked_at`
-is when it was read. Intent logs are reused for the same minute.
+A state is read from KMS when asked for and reused for
+`ENCLAVE_MIGRATION_READ_TTL`, a minute by default; `checked_at` is when it was
+read. An `unknown` state is reused for only thirty seconds, so a throttled or
+failed read is retried soon. Intent logs are reused for the same TTL, and no
+longer than the key states they carry. The SSM overlay can raise the TTL to its
+`10m` cap, and a log carries no read time, so allow for one up to ten minutes old.
 
 `genesis` is found once per boot, before anything is decrypted or published:
 each snapshot's predecessor is followed through the published `snapshot/<pcr0>`
@@ -1161,8 +1167,11 @@ answer wins. Predecessor replicas share the challenge and intent chain.
    is unnecessary and is ignored.
 4. After the cooldown, the predecessor creates the successor's KMS key and
    encrypts the seed and TLS key under it. Nothing has left the enclave yet. It
-   then re-checks the intent and its migration lease, and records one
-   `finalised` intent carrying the successor's snapshot.
+   then re-checks the intent, the abort parameter and its migration lease, and
+   records one `finalised` intent carrying the successor's snapshot.
+   The abort is re-read because minting the key takes seconds and only a poll
+   records an abort; a write that lands in the instant before the record is
+   still too late, so abort during the cooldown rather than on its expiry.
    Its attestation is the transition receipt. That record is the handoff: the
    commit, the release of the ciphertexts and the audit trail are the same
    locked write.

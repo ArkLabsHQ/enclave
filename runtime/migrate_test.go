@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/hf/nsm/request"
@@ -28,7 +29,7 @@ func TestMigratorPreviousPCR0Info(t *testing.T) {
 		m, err := NewMigrator(
 			successorTestCfg(previous),
 			kmsTestNSMWithPCR0(t, infoPCR0Bytes), NewSSM(&fakeSSM{err: errors.New("ssm down")}),
-			s3f, newKeyAuditor(newFakeKMS(), migrationReadTTL), migrationIntentTestBucket,
+			s3f, newFakeKMS(), migrationIntentTestBucket,
 		)
 		require.NoError(t, err)
 		return m
@@ -55,6 +56,29 @@ func TestMigratorPreviousPCR0Info(t *testing.T) {
 	info, err = successor.PreviousPCR0Info(ctx)
 	require.NoError(t, err)
 	require.Equal(t, &PreviousPCR0Info{PCR0: predecessor, Attestation: "transition"}, info)
+}
+
+// A caller that stops waiting for KMS still gets the genesis, its key state unknown.
+func TestMigratorGenesisInfoReportsUnknownWhenCallerStops(t *testing.T) {
+	kms := newFakeKMS()
+	m := &migrator{cfg: testCfg, kmsAPI: kms, genesisInfo: newTTLCache[*GenesisInfo](1)}
+	m.SetSnapshot(Snapshot{genesisPCR0: "genesis", genesisKMSKeyID: "genesis-key"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Holding the fake's lock keeps KMS from answering before the caller gives up.
+	kms.mu.Lock()
+	defer kms.mu.Unlock()
+
+	got := m.GenesisInfo(ctx)
+
+	require.NotNil(t, got)
+	want := &GenesisInfo{
+		PCR0: "genesis",
+		Key: migration.KMSKeyStatus{
+			ID: "genesis-key", State: keyStateUnknown, CheckedAt: got.Key.CheckedAt,
+		},
+	}
+	require.Equal(t, want, got)
 }
 
 func TestMigratorMigrationStatus(t *testing.T) {
@@ -92,7 +116,7 @@ func TestMigratorMigrationStatus(t *testing.T) {
 
 	t.Run("none", func(t *testing.T) {
 		m, fx := setup(t)
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 
 		require.NoError(t, err)
 		require.Equal(t, &MigrationStatus{State: migrationStateNone, SourcePCR0: fx.source}, status)
@@ -101,7 +125,7 @@ func TestMigratorMigrationStatus(t *testing.T) {
 	t.Run("pending", func(t *testing.T) {
 		m, fx := setup(t)
 		require.NoError(t, request(t, m, fx))
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 
 		require.NoError(t, err)
 		require.Equal(t, migrationStateCoolingDown, status.State)
@@ -114,7 +138,7 @@ func TestMigratorMigrationStatus(t *testing.T) {
 		require.NoError(t, request(t, m, fx))
 		_, err := m.intent.Abort(ctx, fx.source, targetPCR0)
 		require.NoError(t, err)
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 
 		require.NoError(t, err)
 		require.Equal(t, migrationStateAborted, status.State)
@@ -125,7 +149,7 @@ func TestMigratorMigrationStatus(t *testing.T) {
 		m, fx := setup(t)
 		published := time.Now().UTC().Add(-3 * time.Minute)
 		seed(t, fx, published)
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 
 		require.NoError(t, err)
 		require.Equal(t, migrationStateEligible, status.State)
@@ -143,7 +167,7 @@ func TestMigratorMigrationStatus(t *testing.T) {
 		fx.s3.putRawObjectAt(key, body, published)
 		fx.s3.putRawObjectAt(key, fx.reattest(t, body), published)
 		fx.s3.putRawObjectAt(key, body, time.Now().UTC())
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 
 		require.NoError(t, err)
 		require.Equal(t, migrationStateCoolingDown, status.State)
@@ -154,7 +178,7 @@ func TestMigratorMigrationStatus(t *testing.T) {
 		m, fx := setup(t)
 		// Just under a second of the two-minute cooldown is left.
 		seed(t, fx, time.Now().UTC().Add(-2*time.Minute+999*time.Millisecond))
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 
 		require.NoError(t, err)
 		require.Equal(t, migrationStateCoolingDown, status.State)
@@ -166,7 +190,7 @@ func TestMigratorMigrationStatus(t *testing.T) {
 		m.cfg.MigrationCooldown = 0
 		published := time.Now().UTC().Add(time.Minute)
 		seed(t, fx, published)
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 
 		require.NoError(t, err)
 		require.Equal(t, migrationStateEligible, status.State)
@@ -308,10 +332,14 @@ func TestHandOffToSuccessor(t *testing.T) {
 		err := fx.m.handOffToSuccessor(ctx, leaseHeld)
 
 		require.NoError(t, err)
-		require.Empty(t, fx.ssmf.calls, "finalise reads nothing from SSM")
+		require.Equal(t,
+			[]string{fx.m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse)},
+			fx.ssmf.calls,
+			"finalise reads only the abort parameter",
+		)
 		require.Equal(t, before, fx.ssmf.params, "finalise writes nothing to SSM")
 
-		status, err := fx.m.MigrationStatus(ctx)
+		status, err := fx.m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateFinalised, status.State)
 		require.Equal(t, newPCR0, status.TargetPCR0)
@@ -544,7 +572,7 @@ func TestHandOffToSuccessor(t *testing.T) {
 
 		require.ErrorIs(t, err, ErrLeaseLost)
 		require.False(t, aborted)
-		status, err := fx.m.MigrationStatus(ctx)
+		status, err := fx.m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateEligible, status.State, "the intent log is unchanged")
 	})
@@ -596,7 +624,7 @@ func TestHandOffToSuccessor(t *testing.T) {
 			abort := fx.m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse)
 			fx.ssmf.params[abort] = newPCR0
 			require.NoError(t, advanceMigrationForTest(t, ctx, fx.m))
-			status, err := fx.m.MigrationStatus(ctx)
+			status, err := fx.m.scanMigrationStatus(ctx)
 			require.NoError(t, err)
 			require.Equal(t, migrationStateAborted, status.State)
 
@@ -781,7 +809,7 @@ func TestChallengeRotationRetiresOldAnswers(t *testing.T) {
 	))
 	require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
-	status, err := m.MigrationStatus(ctx)
+	status, err := m.scanMigrationStatus(ctx)
 	require.NoError(t, err)
 	require.Equal(t, migrationStateNone, status.State)
 	require.Empty(t, fx.s3.objects, "a stale answer must publish no intent")
@@ -812,7 +840,7 @@ func TestFailedChallengeRotationRecordsNoIntent(t *testing.T) {
 	require.Error(t, advanceMigrationForTest(t, ctx, m))
 
 	// An intent recorded here would outlive its still-live challenge.
-	status, err := m.MigrationStatus(ctx)
+	status, err := m.scanMigrationStatus(ctx)
 	require.NoError(t, err)
 	require.Equal(t, migrationStateNone, status.State)
 	require.Empty(t, fx.s3.objects)
@@ -820,7 +848,7 @@ func TestFailedChallengeRotationRecordsNoIntent(t *testing.T) {
 	// The answer still matches the unrotated challenge, so the next round adopts it.
 	ssmf.putErrs = nil
 	require.NoError(t, advanceMigrationForTest(t, ctx, m))
-	status, err = m.MigrationStatus(ctx)
+	status, err = m.scanMigrationStatus(ctx)
 	require.NoError(t, err)
 	require.Equal(t, target, status.TargetPCR0)
 }
@@ -849,7 +877,7 @@ func TestPredecessorIgnoresChallengeFromAnotherMeasurement(t *testing.T) {
 
 	require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
-	status, err := m.MigrationStatus(ctx)
+	status, err := m.scanMigrationStatus(ctx)
 	require.NoError(t, err)
 	require.Equal(t, migrationStateNone, status.State)
 	require.Empty(t, fx.s3.objects, "an answer to a foreign challenge must publish no intent")
@@ -921,7 +949,7 @@ func TestMayRecordMigrationTakesTheFirstValidAnswer(t *testing.T) {
 
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, live, status.TargetPCR0)
 	})
@@ -935,7 +963,7 @@ func TestMayRecordMigrationTakesTheFirstValidAnswer(t *testing.T) {
 
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Contains(t, candidates, status.TargetPCR0)
 		require.Equal(t, uint64(1), status.Sequence)
@@ -951,7 +979,7 @@ func TestMayRecordMigrationTakesTheFirstValidAnswer(t *testing.T) {
 
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, &MigrationStatus{State: migrationStateNone, SourcePCR0: own}, status)
 	})
@@ -1069,12 +1097,60 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 	// isFinalisedFor reports whether m's active intent is finalised for target.
 	isFinalisedFor := func(t *testing.T, m *migrator, target string) bool {
 		t.Helper()
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		return status.State == migrationStateFinalised && status.TargetPCR0 == target
 	}
 	// released counts the handoffs m has released, whatever became of them.
 	released := func(m *migrator) int { return finalisedIntentCount(m.intent.s3.(*fakeS3)) }
+
+	t.Run("an abort written during the handoff stops the commit", func(t *testing.T) {
+		m, ssmf, session := setup(t)
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		answer(t, m, session, newPCR0)
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		// The abort lands while the key is being minted: absent on the eligible
+		// round's first read, named on the re-read before the commit.
+		ssmf.getSeq = map[string][]string{
+			m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse): {"", newPCR0},
+		}
+
+		require.ErrorIs(t,
+			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
+		)
+		require.Zero(t, released(m), "a late abort must stop the handoff before it releases")
+
+		// Nothing is lost: the next round records the abort as it always would.
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		status, err := m.scanMigrationStatus(ctx)
+		require.NoError(t, err)
+		require.Equal(t, migrationStateAborted, status.State)
+	})
+
+	t.Run("an abort replacing an earlier one is not hidden by the cache", func(t *testing.T) {
+		m, ssmf, session := setup(t)
+		m.ssm = NewSSMTTLCache(m.ssm, time.Minute) // as production wraps it
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		answer(t, m, session, newPCR0)
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		// The abort still names an earlier candidate on the eligible round's first
+		// read, and names this target by the re-read before the commit.
+		earlierTarget := strings.Repeat("ef", 48)
+		ssmf.getSeq = map[string][]string{
+			m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse): {
+				earlierTarget, newPCR0,
+			},
+		}
+
+		require.ErrorIs(t,
+			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
+		)
+		require.Zero(t, released(m), "a cached abort must not let the handoff release")
+	})
 
 	t.Run("a candidate answering is the whole trigger", func(t *testing.T) {
 		m, _, session := setup(t)
@@ -1109,7 +1185,7 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
 		require.Zero(t, released(m), "an aborted handoff must release nothing")
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateAborted, status.State)
 
@@ -1121,7 +1197,7 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
 		require.Zero(t, released(m))
-		status, err = m.MigrationStatus(ctx)
+		status, err = m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateAborted, status.State)
 	})
@@ -1133,14 +1209,14 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
 		answer(t, m, session, newPCR0)
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateCoolingDown, status.State)
 
 		ssmf.params[m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse)] = newPCR0
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
-		status, err = m.MigrationStatus(ctx)
+		status, err = m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateAborted, status.State)
 	})
@@ -1158,7 +1234,7 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 		ssmf.params[m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse)] = newPCR0
 		require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateAborted, status.State)
 		require.Equal(t, 1, released(m), "the released handoff stays on record")
@@ -1232,7 +1308,7 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 					ssmf.params[abort] = aborted
 					require.NoError(t, advanceMigrationForTest(t, ctx, m))
 
-					status, err := m.MigrationStatus(ctx)
+					status, err := m.scanMigrationStatus(ctx)
 					require.NoError(t, err)
 					require.Equal(t, migrationStateAborted, status.State)
 					require.Equal(t, uint64(2), status.Sequence)
@@ -1266,7 +1342,7 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 
 			require.ErrorIs(t, advanceMigrationForTest(t, ctx, m), errMigrationIntentAmbiguous)
 		}
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateAmbiguous, status.State)
 		require.ElementsMatch(t, []string{newPCR0, otherPCR0}, status.AmbiguousTargets,
@@ -1606,7 +1682,7 @@ func requestMigrationTo(
 	if err := advanceMigrationForTest(t, ctx, m); err != nil {
 		return nil, err
 	}
-	return m.MigrationStatus(ctx)
+	return m.scanMigrationStatus(ctx)
 }
 
 // leaseHeld stands in for a migration lease that is still held.

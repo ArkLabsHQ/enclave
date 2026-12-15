@@ -43,6 +43,21 @@ func TestEverySignalHasAUniqueName(t *testing.T) {
 	require.Equal(t, "unknown", signalCount.String(), "the sentinel must not name a stream")
 }
 
+func TestTimedKeepsAClientWithoutATransportUsable(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(up.Close)
+	telemetry := NewTelemetry(testCfg, nil)
+
+	timed := telemetry.timed(otlpEndpointLogs, otlpClient{base: up.URL, client: &http.Client{}})
+
+	resp, err := timed.client.Get(up.URL)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+}
+
 func TestJSONErrorEncodesTheMessage(t *testing.T) {
 	body := jsonError(`quote " backslash \ and <angle>`)
 
@@ -222,6 +237,17 @@ func TestShutdownFlushesLogsWhenATraceExportHangs(t *testing.T) {
 		flushed = flushed || bytes.Contains(call.body, []byte("runtime failed"))
 	}
 	require.True(t, flushed, "a hung trace export must not cost the fatal log record")
+}
+
+func TestSlogHandlerSkipsTCPHealthChecks(t *testing.T) {
+	var stderr bytes.Buffer
+	logger := slog.New(newSlogHandler(&stderr, nil))
+
+	logger.Info("http: TLS handshake error from 192.168.127.1:56479: EOF")
+	require.Empty(t, stderr.String())
+
+	logger.Info("http: TLS handshake error from 192.168.127.1:56479: unexpected EOF")
+	require.Contains(t, stderr.String(), "unexpected EOF")
 }
 
 func TestSlogHandlerWithoutAProviderWritesStderrOnly(t *testing.T) {

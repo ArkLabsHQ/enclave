@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	kmscmd "github.com/aws/aws-sdk-go-v2/service/kms"
@@ -20,7 +19,6 @@ const (
 	keyStatePendingDeletion = "pending_deletion"
 	keyStateDeleted         = "deleted"
 	keyStateUnknown         = "unknown"
-	keyStateProbeTimeout    = 5 * time.Minute
 )
 
 type kmsW struct {

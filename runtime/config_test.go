@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -27,6 +29,7 @@ func newTestConfig(namespace, appName string, dev bool) *Config {
 		IntentRetention:    prodRetention,
 		IntentWriteTimeout: prodIntentWriteTimeout,
 		MigrationCooldown:  defaultMigrationCooldown,
+		MigrationReadTTL:   migrationReadTTL,
 		ClockSyncInterval:  prodClockSyncInterval,
 		ChildEnv:           make(map[string]string),
 	}
@@ -239,6 +242,63 @@ func TestConfigValidate(t *testing.T) {
 			mutate:  func(c *Config) { c.FQDN = "" },
 			wantErr: "config is missing FQDN",
 		},
+		{
+			// The public proxy forwards to the application port, so a runtime
+			// listener there would answer clients in the application's place.
+			name: "application port is the IMDS forwarder to the host",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = defaultViproxyIn, "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			name:    "application port is the internal API listener",
+			mutate:  func(c *Config) { c.AppPort = strconv.Itoa(intPort) },
+			wantErr: "is the internal API listener",
+		},
+		{
+			name:    "application port is the public TLS listener",
+			mutate:  func(c *Config) { c.AppPort = strconv.Itoa(extPort) },
+			wantErr: "is the public TLS listener",
+		},
+		{
+			// The forwarder reads ":80" as TCP on every interface, loopback included.
+			name: "application port is an all-interfaces IMDS forwarder",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = ":80", "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			name: "application port is a localhost IMDS forwarder",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = "localhost:80", "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			// The forwarder binds port 80 for "080" too.
+			name: "application port is an IMDS forwarder port with a leading zero",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = "127.0.0.1:080", "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			// And for the service name "http".
+			name: "application port is an IMDS forwarder port named by service",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = "127.0.0.1:http", "80"
+			},
+			wantErr: "application port 80 is the IMDS forwarder to the host",
+		},
+		{
+			// A VSOCK forwarder owns no loopback port.
+			name: "application port matching a VSOCK forwarder port is fine",
+			mutate: func(c *Config) {
+				c.ViproxyInAddr, c.AppPort = "3:8002", "8002"
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := valid()
@@ -385,6 +445,34 @@ func TestLoadConfigMigrationCooldown(t *testing.T) {
 				require.Equal(t, tc.want, cfg.MigrationCooldown)
 			})
 		}
+	}
+}
+
+func TestTakeMigrationReadTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		wantTTL     time.Duration
+		wantErr     string
+	}{
+		{name: "unset", wantTTL: time.Minute},
+		{name: "override", value: " 5m ", wantTTL: 5 * time.Minute},
+		{name: "the maximum", value: "10m", wantTTL: 10 * time.Minute},
+		{name: "above the maximum is capped", value: "10m1s", wantTTL: 10 * time.Minute},
+		{name: "below the minimum is raised", value: "1ns", wantTTL: time.Second},
+		{name: "zero", value: "0s", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
+		{name: "negative", value: "-1m", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
+		{
+			name: "unparseable", value: "nope",
+			wantErr: `invalid ENCLAVE_MIGRATION_READ_TTL "nope": time: invalid duration "nope"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envMigrationReadTTL, tc.value)
+
+			ttl, err := takeMigrationReadTTL()
+
+			require.Equal(t, []any{tc.wantTTL, tc.wantErr}, []any{ttl, errorText(err)})
+		})
 	}
 }
 
@@ -577,12 +665,13 @@ func TestApplySSMOverlay(t *testing.T) {
 	t.Run("updates mutable runtime config", func(t *testing.T) {
 		cfg := *testCfg
 		err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
-			path(envAppPort):       "9090",
-			path(envFQDN):          "app.example.com",
-			path(envUseACME):       "TRUE",
-			path(envACMEDirectory): "https://acme.example.com/directory",
-			path(envACMEEmail):     "ops@example.com",
-			path(envACMECA):        "test-ca",
+			path(envAppPort):          "9090",
+			path(envFQDN):             "app.example.com",
+			path(envUseACME):          "TRUE",
+			path(envACMEDirectory):    "https://acme.example.com/directory",
+			path(envACMEEmail):        "ops@example.com",
+			path(envACMECA):           "test-ca",
+			path(envMigrationReadTTL): "5m",
 		}))
 		require.NoError(t, err)
 		require.Equal(t, "9090", cfg.AppPort)
@@ -592,6 +681,7 @@ func TestApplySSMOverlay(t *testing.T) {
 		require.Equal(t, "https://acme.example.com/directory", cfg.ACMEDirectory)
 		require.Equal(t, "ops@example.com", cfg.ACMEEmail)
 		require.Equal(t, "test-ca", cfg.ACMECA)
+		require.Equal(t, 5*time.Minute, cfg.MigrationReadTTL)
 	})
 
 	t.Run("rejects invalid application port", func(t *testing.T) {
@@ -602,6 +692,64 @@ func TestApplySSMOverlay(t *testing.T) {
 
 		require.ErrorContains(t, err, "invalid application port")
 		require.Equal(t, testCfg.AppPort, cfg.AppPort)
+	})
+
+	// The overlay is host-written and unmeasured, so it must never aim the public
+	// proxy at a runtime listener, least of all the IMDS forwarder to the host.
+	t.Run("rejects an application port the runtime owns", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			port string
+			want []any
+		}{
+			{
+				name: "the IMDS forwarder to the host",
+				port: "80",
+				want: []any{"application port 80 is the IMDS forwarder to the host", "7074"},
+			},
+			{
+				name: "the internal API listener",
+				port: "8080",
+				want: []any{"application port 8080 is the internal API listener", "7074"},
+			},
+			{
+				name: "the public TLS listener",
+				port: "443",
+				want: []any{"application port 443 is the public TLS listener", "7074"},
+			},
+			{
+				name: "a free port is still applied",
+				port: "9090",
+				want: []any{"", "9090"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testConfig()
+				cfg.ExtPort, cfg.IntPort = extPort, intPort
+				cfg.ViproxyInAddr = defaultViproxyIn
+
+				err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
+					path(envAppPort): tc.port,
+				}))
+
+				got := ""
+				if err != nil {
+					got = err.Error()
+				}
+				require.Equal(t, tc.want, []any{got, cfg.AppPort})
+			})
+		}
+	})
+
+	// The overlay is host-written, so it is held to the image's bounds.
+	t.Run("caps a migration read TTL above the maximum", func(t *testing.T) {
+		cfg := *testCfg
+		err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
+			path(envMigrationReadTTL): "1h",
+		}))
+
+		require.NoError(t, err)
+		require.Equal(t, maxMigrationReadTTL, cfg.MigrationReadTTL)
 	})
 
 	t.Run("rejects colliding telemetry names", func(t *testing.T) {
@@ -773,4 +921,25 @@ func TestApplySSMOverlayAllowlistedEnvPreservesLoadedConfig(t *testing.T) {
 	after, err := LoadStaticSecretMetadata(*cfg)
 	require.NoError(t, err)
 	require.Equal(t, metadata, after, "boot must parse the captured secret definitions")
+}
+
+func TestLoadConfigWarnsUnrecognizedEnclaveEnv(t *testing.T) {
+	setConfigTestEnv(t, false)
+	t.Setenv("ENCLAVE_TRACING", "true")
+
+	var buf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	cfg, err := LoadConfig()
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Equal(t, "true", os.Getenv("ENCLAVE_TRACING"))
+	require.Contains(
+		t,
+		buf.String(),
+		"unrecognized ENCLAVE_* environment variable",
+	)
+	require.Contains(t, buf.String(), "ENCLAVE_TRACING")
 }

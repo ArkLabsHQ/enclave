@@ -81,6 +81,7 @@ func newCertManager(
 		return nil, err
 	}
 	m.currentCert.Store(bundle)
+	servedCertNotAfter.Store(bundle.notAfter.Unix())
 
 	attData.SetTLSKeyHashSource(func() ([sha256.Size]byte, bool) {
 		return m.currentCert.Load().keyHash, true
@@ -99,7 +100,10 @@ func (m *certManager) resolve(ctx context.Context) (*certBundle, error) {
 
 	// Prevents duplicate issuance if multiple enclaves start up at once.
 	slog.Info("no shared certificate found, issuing", "fqdn", m.fqdn)
-	lease, err := AcquireLease(ctx, m.cfg, m.s3, m.leaseBucket, certLeaseName, leaseTTL)
+	// Bounded so a lease that is never released cannot hang boot.
+	waitCtx, cancel := context.WithTimeout(ctx, certIssueTimeout)
+	defer cancel()
+	lease, err := AcquireLease(waitCtx, m.cfg, m.s3, m.leaseBucket, certLeaseName, leaseTTL)
 	if err != nil {
 		return nil, fmt.Errorf("acquire renewal lease for first issuance: %w", err)
 	}
@@ -135,6 +139,7 @@ func (m *certManager) tick(ctx context.Context) error {
 	}
 	if stored != nil && stored.etag != m.currentETag() {
 		m.currentCert.Store(stored)
+		servedCertNotAfter.Store(stored.notAfter.Unix())
 		slog.Info("adopted a peer's certificate renewal",
 			"fqdn", m.fqdn, "etag", stored.etag, "not_after", stored.notAfter.UTC())
 	}
@@ -150,6 +155,7 @@ func (m *certManager) tick(ctx context.Context) error {
 	}
 	if renewed != nil {
 		m.currentCert.Store(renewed)
+		servedCertNotAfter.Store(renewed.notAfter.Unix())
 	}
 
 	if left := time.Until(m.currentCert.Load().notAfter); left < certHardFloor {

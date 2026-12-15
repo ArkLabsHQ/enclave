@@ -21,9 +21,9 @@ import (
 	"net/http/httputil"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/ArkLabsHQ/enclave/internal/signing"
 	"github.com/ArkLabsHQ/enclave/runtime/nitriding"
 	"go.opentelemetry.io/otel"
@@ -70,6 +70,7 @@ type RuntimeInfo struct {
 	Version                  string           `json:"version"`
 	Status                   string           `json:"status"`
 	Candidate                *CandidateInfo   `json:"candidate,omitempty"`
+	CurrentPCR0              string           `json:"current_pcr0"`
 	PreviousPCR0             string           `json:"previous_pcr0"`
 	PreviousPCR0Attestation  string           `json:"previous_pcr0_attestation,omitempty"`
 	MigrationCooldownSeconds int              `json:"migration_cooldown_seconds"`
@@ -77,16 +78,21 @@ type RuntimeInfo struct {
 	Migration                *MigrationStatus `json:"migration"`
 	UpstreamApp              UpstreamAppInfo  `json:"upstream_app"`
 	KMSKeyLocked             bool             `json:"kms_key_locked"`
-	Ancestry                 *AncestryInfo    `json:"ancestry,omitempty"`
+	Genesis                  *GenesisInfo     `json:"genesis,omitempty"`
 	// Error says why boot stopped, when Status is failed.
 	Error string `json:"error,omitempty"`
+}
+
+// GenesisInfo is the chain's first generation and its KMS key's status.
+type GenesisInfo struct {
+	PCR0 string                 `json:"pcr0"`
+	Key  migration.KMSKeyStatus `json:"key"`
 }
 
 type Servers interface {
 	Start(ctx context.Context, cfg Config) error
 	ConfigureEnclaveInfoHandler(migrator Migrator) error
 	ReportBootFailure(err error)
-	SetAncestry(ctx context.Context, ancestry Ancestry)
 }
 
 type servers struct {
@@ -97,8 +103,7 @@ type servers struct {
 	em  *http.ServeMux
 	rt  RuntimeState
 
-	attData  *AttestationData
-	ancestry atomic.Value // Ancestry, set once state is established
+	attData *AttestationData
 }
 
 func SetupHttpServers(
@@ -112,7 +117,15 @@ func SetupHttpServers(
 	http.DefaultTransport.(*http.Transport).MaxIdleConnsPerHost = 500
 	http.DefaultTransport.(*http.Transport).MaxIdleConns = 500
 
-	revProxy := httputil.NewSingleHostReverseProxy(cfg.AppWebSrv)
+	revProxy := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			// Pass the query as sent; Go would drop parts it cannot parse.
+			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			r.SetURL(cfg.AppWebSrv)
+			r.Out.Host = r.In.Host // the app keeps seeing the host the client asked for
+			r.SetXForwarded()
+		},
+	}
 	revProxy.BufferPool = nitriding.NewBufPool()
 	revProxy.Transport = upstreamTransport(cfg.UpstreamProtocol)
 	if cfg.ExportTraces {
@@ -238,12 +251,6 @@ func registerRuntimeV1Handlers(
 	)
 }
 
-// SetAncestry starts the audit after boot establishes lineage.
-func (s *servers) SetAncestry(ctx context.Context, ancestry Ancestry) {
-	ancestry.Start(ctx)
-	s.ancestry.Store(ancestry)
-}
-
 func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 	info := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -261,12 +268,6 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 				http.StatusInternalServerError)
 			return
 		}
-		// Snapshot is local and cannot fail.
-		var ancestryInfo *AncestryInfo
-		if ancestry, ok := s.ancestry.Load().(Ancestry); ok {
-			ancestryInfo = ancestry.Snapshot()
-		}
-
 		status := s.rt.Status()
 		var candidate *CandidateInfo
 		if status == runtimeStatusCandidate {
@@ -281,6 +282,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 			Version:                  Version,
 			Status:                   status,
 			Candidate:                candidate,
+			CurrentPCR0:              migrator.CurrentPCR0(),
 			PreviousPCR0:             prevInfo.PCR0,
 			PreviousPCR0Attestation:  prevInfo.Attestation,
 			MigrationCooldownSeconds: int(s.cfg.MigrationCooldown.Seconds()),
@@ -288,12 +290,36 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 			Migration:                migrationStatus,
 			UpstreamApp:              s.rt.UpstreamAppInfo(),
 			KMSKeyLocked:             s.cfg.KMSLocked,
-			Ancestry:                 ancestryInfo,
+			Genesis:                  migrator.GenesisInfo(r.Context()),
 		})
 	}
 	// Signed on request like application responses, once the signing key exists.
 	s.rm.Handle("GET /enclave/v1/info", routeSpan(
 		s.cfg.ExportTraces, "enclave-info", signResponses(s.attData, http.HandlerFunc(info)),
+	))
+
+	migrationLog := func(w http.ResponseWriter, r *http.Request) {
+		pcr0 := r.URL.Query().Get("pcr0")
+		if pcr0 != "" {
+			normalized, _, err := normalizePCR0(pcr0)
+			if err != nil {
+				http.Error(w, "pcr0 "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			pcr0 = normalized
+		}
+		generation, err := migrator.MigrationGeneration(r.Context(), pcr0)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to read migration intents: %v", err),
+				migrationHTTPStatus(err))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(generation)
+	}
+	s.rm.Handle("GET /enclave/v1/migration", routeSpan(
+		s.cfg.ExportTraces, "enclave-migration",
+		signResponses(s.attData, http.HandlerFunc(migrationLog)),
 	))
 
 	return nil
@@ -314,8 +340,8 @@ func (s *servers) ReportBootFailure(err error) {
 	})
 }
 
-// migrationHTTPStatus maps the errors /enclave/v1/info can surface. Migration
-// itself has no HTTP surface; only reading its status does.
+// migrationHTTPStatus maps the errors /enclave/v1/info and /enclave/v1/migration
+// can surface. Migration itself has no HTTP surface; only reading its state does.
 func migrationHTTPStatus(err error) int {
 	switch {
 	case errors.Is(err, errMigrationIntentStoreUnavailable):
@@ -330,8 +356,14 @@ func migrationHTTPStatus(err error) int {
 // other 4xx, and every 4xx on the internal listener, are real client errors and
 // stay logged.
 func metricsMiddleware(telemetry *Telemetry, public bool) func(http.Handler) http.Handler {
+	inflight := &telemetry.internalInflight
+	if public {
+		inflight = &telemetry.publicInflight
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inflight.Add(1)
+			defer inflight.Add(-1)
 			start := time.Now()
 			sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(sw, r)
@@ -767,7 +799,8 @@ type tracedTransport struct {
 }
 
 func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	ctx, span := otel.Tracer(runtimeService).Start(r.Context(), "upstream",
+	ctx, span := otel.Tracer(runtimeService).Start(
+		r.Context(), "upstream",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			spanMethod(r.Method),
@@ -818,6 +851,7 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap exposes the real writer for deadlines and proxied upgrades.
 func (w *statusWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }

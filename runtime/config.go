@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -29,6 +30,7 @@ const (
 	envInsecureVerifySkipped = "ENCLAVE_INSECURE_VERIFY_SKIPPED"
 	envVerifyClockSource     = "ENCLAVE_VERIFY_CLOCK_SOURCE"
 	envMigrationCooldown     = "ENCLAVE_MIGRATION_COOLDOWN"
+	envMigrationReadTTL      = "ENCLAVE_MIGRATION_READ_TTL"
 
 	// Networking and telemetry.
 	envFQDN             = "ENCLAVE_FQDN"
@@ -90,8 +92,6 @@ const (
 
 	migrationPollInterval    = 5 * time.Second
 	migrationChallengeRotate = time.Minute
-
-	inheritCutoffPollInterval = 30 * time.Second
 
 	migrationAbortResponse = "abort"
 
@@ -162,6 +162,7 @@ type Config struct {
 	IntentRetention       time.Duration
 	IntentWriteTimeout    time.Duration
 	MigrationCooldown     time.Duration
+	MigrationReadTTL      time.Duration
 	ClockSyncInterval     time.Duration
 	LogShipInterval       time.Duration
 	LogRetentionDays      int32
@@ -234,6 +235,8 @@ func LoadConfig() (*Config, error) {
 		ChildEnv:              make(map[string]string),
 	}
 
+	// Taken in every mode so it never reaches the app; it only applies in dev mode.
+	insecureVerifySkipped := takeEnv(envInsecureVerifySkipped) == "true"
 	if takeEnv(envDev) == "true" {
 		cfg.KMSLocked = false
 		cfg.SnapshotRetention = devSnapshotRetention
@@ -243,7 +246,7 @@ func LoadConfig() (*Config, error) {
 
 		// only allow overriding cfg.InsecureVerifySkipped in dev mode
 		// It is false by default unless explicitly overridden
-		cfg.InsecureVerifySkipped = takeEnv(envInsecureVerifySkipped) == "true"
+		cfg.InsecureVerifySkipped = insecureVerifySkipped
 	}
 
 	if cfg.ExportTraces, err = takeEnvBool(envTraces); err != nil {
@@ -267,10 +270,19 @@ func LoadConfig() (*Config, error) {
 
 		cfg.MigrationCooldown = d
 	}
+	if cfg.MigrationReadTTL, err = takeMigrationReadTTL(); err != nil {
+		return nil, err
+	}
 
 	for v := range strings.SplitSeq(takeEnv(envOverrideAllowList), ",") {
 		cfg.OverrideAllowList[strings.TrimSpace(v)] = true
 	}
+
+	// Warn about any unrecognized ENCLAVE_* variables left unconsumed
+	// in the environment. This runs on the success path only: if earlier
+	// parsing fails, the fatal boot error is immediately actionable
+	// and partial consumption makes warning incomplete.
+	warnUnrecognizedEnclaveEnv()
 
 	return cfg, nil
 }
@@ -323,6 +335,9 @@ func (c *Config) Validate() error {
 	if c.AppPort == "" {
 		return fmt.Errorf("config is missing application process settings")
 	}
+	if err := c.checkAppPort(c.AppPort); err != nil {
+		return err
+	}
 	if c.LogShipInterval <= 0 || c.LogRetentionDays <= 0 {
 		return fmt.Errorf("config has invalid telemetry timing")
 	}
@@ -349,6 +364,45 @@ func (c *Config) validateTelemetryEnv() error {
 	}
 	if c.OtelEndpointEnv == c.OtelTokenEnv {
 		return fmt.Errorf("%s and %s must use different names", envOtelEndpointEnv, envOtelTokenEnv)
+	}
+	return nil
+}
+
+// checkAppPort rejects a value the application cannot serve on, or a port a runtime
+// listener owns: the public proxy forwards decrypted client traffic there, so the
+// runtime itself, or the host behind the IMDS forwarder, would answer. The SSM
+// overlay is host-written and unmeasured, so it is checked here and again in Validate.
+func (c Config) checkAppPort(value string) error {
+	invalid := fmt.Errorf("invalid application port %q", value)
+	port, err := strconv.ParseUint(value, 10, 16)
+	if err != nil {
+		return invalid
+	}
+	if port == 0 {
+		return invalid
+	}
+	switch uint16(port) {
+	case c.ExtPort:
+		return fmt.Errorf("application port %s is the public TLS listener", value)
+	case c.IntPort:
+		return fmt.Errorf("application port %s is the internal API listener", value)
+	}
+	// A VSOCK ViproxyInAddr ("3:8002") owns no loopback port; any other is TCP,
+	// as parseViproxyAddr reads it, ":80" and "localhost:80" included.
+	host, imdsPort, err := net.SplitHostPort(c.ViproxyInAddr)
+	if err != nil {
+		return nil
+	}
+	if _, err := strconv.ParseUint(host, 10, 32); err == nil {
+		return nil
+	}
+	// Read the port as ResolveTCPAddr does, so "080" and "http" are port 80 too.
+	forwarderPort, err := net.LookupPort("tcp", imdsPort)
+	if err != nil {
+		return nil
+	}
+	if uint64(forwarderPort) == port {
+		return fmt.Errorf("application port %s is the IMDS forwarder to the host", value)
 	}
 	return nil
 }
@@ -412,9 +466,8 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 
 		switch key {
 		case envAppPort:
-			port, err := strconv.ParseUint(p.Value, 10, 16)
-			if err != nil || port == 0 {
-				return fmt.Errorf("invalid application port %q", p.Value)
+			if err := c.checkAppPort(p.Value); err != nil {
+				return err
 			}
 			appWebSrv, err := url.Parse("http://127.0.0.1:" + p.Value)
 			if err != nil {
@@ -436,6 +489,12 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 			c.OtelEndpointEnv = p.Value
 		case envOtelTokenEnv:
 			c.OtelTokenEnv = p.Value
+		case envMigrationReadTTL:
+			ttl, err := parseMigrationReadTTL(p.Value)
+			if err != nil {
+				return err
+			}
+			c.MigrationReadTTL = ttl
 		// key is not an overridable env var, check if overriding is allowed by the app
 		default:
 			if _, allowed := c.OverrideAllowList[key]; !allowed {
@@ -580,4 +639,45 @@ func logRetentionDays() int32 {
 		return defaultLogRetentionDays
 	}
 	return int32(days)
+}
+
+// takeMigrationReadTTL reads ENCLAVE_MIGRATION_READ_TTL; zero would disable caching.
+func takeMigrationReadTTL() (time.Duration, error) {
+	value := takeEnv(envMigrationReadTTL)
+	if value == "" {
+		return migrationReadTTL, nil
+	}
+	return parseMigrationReadTTL(value)
+}
+
+// parseMigrationReadTTL bounds a read TTL from the image or the SSM overlay, holding it between the minimum and maximum.
+func parseMigrationReadTTL(value string) (time.Duration, error) {
+	ttl, err := time.ParseDuration(value)
+	switch {
+	case err != nil:
+		return 0, fmt.Errorf("invalid %s %q: %w", envMigrationReadTTL, value, err)
+	case ttl <= 0:
+		return 0, fmt.Errorf("%s must be positive", envMigrationReadTTL)
+	case ttl < minMigrationReadTTL:
+		slog.Warn("raising migration read TTL",
+			"env", envMigrationReadTTL, "value", value, "floor", minMigrationReadTTL)
+		return minMigrationReadTTL, nil
+	case ttl > maxMigrationReadTTL:
+		slog.Warn("capping migration read TTL",
+			"env", envMigrationReadTTL, "value", value, "cap", maxMigrationReadTTL)
+		return maxMigrationReadTTL, nil
+	}
+	return ttl, nil
+}
+
+// warnUnrecognizedEnclaveEnv logs every ENCLAVE_* variable left in the
+// environment. LoadConfig takes out each name it reads, so a name still here is
+// one the runtime does not use, most likely a typo.
+func warnUnrecognizedEnclaveEnv() {
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "ENCLAVE_") {
+			slog.Warn("unrecognized ENCLAVE_* environment variable", "key", key)
+		}
+	}
 }

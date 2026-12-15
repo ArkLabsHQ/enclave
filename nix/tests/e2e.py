@@ -1,8 +1,9 @@
 # default.nix prepends PCR0s, AWS_NODE_IP, and MIGRATION_COOLDOWN_SECONDS.
 # default.nix also prepends helpers.py.
-# The NixOS test driver injects aws, blue, blue_peer, green, and green_peer.
+# The NixOS test driver injects aws, blue, blue_peer, green, green_peer, and orange.
 
 import base64
+import time
 from datetime import datetime, timedelta, timezone
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -14,6 +15,7 @@ LOG_PREFIX = "/ark/e2e/dev/testapp/enclave"
 INSTANCE_ID = "i-0e2ce2ce2ce2ce2ce"
 BACKDATE_SECONDS = 48 * 3600
 INTENT_KEY = f"migration-intent/{BLUE_PCR0}/{1:020d}"
+ABORT_PARAM = f"/ark/e2e/dev/testapp/enclave/MigrationResponse/{BLUE_PCR0}/abort"
 # Scalar 2 matches Blue's baked publicKey pin in default.nix.
 BLUE_THIRD_SECRET = "00" * 31 + "02"
 # Scalar 1 matches Green's baked publicKey pin in default.nix.
@@ -219,9 +221,7 @@ for node in BLUES:
 
 for node in BLUES:
     assert env_value(node, "E2E_OVERRIDE") == "override-from-ssm"
-    assert env_value(node, "E2E_INHERITED") == INHERITED
-    assert env_value(node, "E2E_CUTOFF") == INHERITED
-    assert env_value(node, "E2E_EXPIRED") == ""
+    assert env_value(node, "E2E_INHERITED") == INHERITED_WITH_CUTOFF
     assert env_value(node, "E2E_THIRD_KEY") == BLUE_THIRD_SECRET
     second = env_value(node, "E2E_SECOND_KEY")
     assert len(second) == 64, second
@@ -574,8 +574,42 @@ for node in BLUES:
 # A request releases nothing: the handoff exists only once it is finalised.
 assert finalised_handoffs(BLUE_PCR0) == []
 
+with subtest("an aborted candidate stops answering until the abort is deleted"):
+    # The operator aborts during the cooldown and leaves the greens running.
+    cloud(f"ssm put-parameter --name {ABORT_PARAM} --type String --value {GREEN_PCR0}")
+    for node in BLUES:
+        node.wait_until_succeeds(
+            "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+            "| jq -e '.migration.state == \"aborted\"'",
+            timeout=60,
+        )
+    # Each green declines the next challenge while the abort names it.
+    for node in GREENS:
+        node.wait_until_succeeds(
+            "tr -d '\\000' </var/log/enclave-console.log "
+            "| grep -F 'migration aborted, not answering the challenge'",
+            timeout=180,
+        )
+    # A blue skips an aborted candidate's answer: six polls add no record.
+    time.sleep(30)
+    for node in BLUES:
+        node.wait_until_succeeds(
+            "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+            "| jq -e '.migration.state == \"aborted\" and .migration.sequence <= 4'",
+            timeout=60,
+        )
+    # Deleting the abort resumes the same greens: a blue requests them again.
+    cloud(f"ssm delete-parameter --name {ABORT_PARAM}")
+    for node in BLUES:
+        node.wait_until_succeeds(
+            "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+            f"| jq -e --arg p '{GREEN_PCR0}' "
+            "'.migration.state == \"cooling_down\" and .migration.target_pcr0 == $p'",
+            timeout=120,
+        )
+
 # Both blues may publish the same request. Replay the earliest genuine version
-# byte-for-byte; it is the one that determines the cooldown's start.
+# of the first one, now aborted, byte-for-byte.
 genuine = intent_versions()
 assert genuine, "no genuine migration intent was published"
 first_intent = min(genuine, key=lambda v: datetime.fromisoformat(v["LastModified"]))
@@ -778,21 +812,45 @@ green.succeed(
     "and .migration_intent_bucket == $bucket'"
 )
 
-# The ancestor-key audit must name blue as the one prior generation and report
-# its key as live: blue's key was never deleted, so anything else -- and
-# "deleted" above all -- would be a false retirement receipt.
+# Green's genesis is blue, with blue's key live: it was never deleted, so
+# anything else -- and "deleted" above all -- would be a false retirement receipt.
 green.wait_until_succeeds(
     "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
-    f"| jq -e --arg prev '{BLUE_PCR0}' "
-    "'.ancestry.checked_at != null "
-    "and .ancestry.complete == true "
-    "and (.ancestry.generations | length) == 1 "
-    "and .ancestry.generations[0].pcr0 == $prev "
-    "and (.ancestry.generations[0].key_id | length) > 0 "
-    "and .ancestry.generations[0].state == \"exists\" "
-    "and (.ancestry | has(\"genesis\") | not)'",
+    f"| jq -e --arg prev '{BLUE_PCR0}' --arg key {shlex.quote(genesis_key)} "
+    "'.genesis.pcr0 == $prev "
+    "and .genesis.key.id == $key "
+    "and .genesis.key.state == \"exists\"'",
     timeout=60,
 )
+
+# Third parties verify the lineage from the records themselves. Green serves
+# any generation's log by PCR0, its own by default: blue's holds its request and
+# handoff exactly as stored, each attested by blue.
+green_log = json.loads(
+    green.succeed("curl -skf --http1.1 https://127.0.0.1/enclave/v1/migration")
+)
+assert green_log["pcr0"] == GREEN_PCR0, green_log
+blue_log = json.loads(
+    green.succeed(
+        f"curl -skf --http1.1 'https://127.0.0.1/enclave/v1/migration?pcr0={BLUE_PCR0}'"
+    )
+)
+assert blue_log["pcr0"] == BLUE_PCR0, blue_log
+assert handoff in [record["object"] for record in blue_log["records"]], blue_log
+# Beside the attested handoff, green reports the state of the key blue created for it.
+handoff_key = next(r["key"] for r in blue_log["records"] if r["object"] == handoff)
+assert (handoff_key["id"], handoff_key["state"]) == (migration_key, "exists"), handoff_key
+verify_migration = (
+    f"--genesis-pcr0 {BLUE_PCR0} --expected-pcr0 {GREEN_PCR0} --insecure-skip-cose-verify "
+    f"--min-cooldown {MIGRATION_COOLDOWN_SECONDS}s"
+)
+verified = green.succeed(
+    f"enclave verify-migration --base-url https://127.0.0.1 {verify_migration}"
+)
+assert f"{BLUE_PCR0}: handed off to {GREEN_PCR0}," in verified, verified
+assert f", key {migration_key} exists (checked " in verified, verified
+assert f"genesis {BLUE_PCR0}: key {genesis_key} exists (checked " in verified, verified
+assert "1 handed off, 0 pending, 0 ignored, 0 failed" in verified, verified
 
 leaf_issuer = served_leaf(green, "-noout -issuer")
 assert "Pebble" in leaf_issuer, leaf_issuer
@@ -887,9 +945,7 @@ assert env_value(green_peer, "E2E_SECOND_KEY") == REPLACEMENT_SECRET
 assert env_value(green_peer, "E2E_THIRD_KEY") == green_third_secret
 assert served_leaf(green_peer, "-noout -pubkey") == tls_public_key
 assert env_value(green_peer, "E2E_OVERRIDE") == "override-from-ssm"
-assert env_value(green_peer, "E2E_INHERITED") == INHERITED
-assert env_value(green_peer, "E2E_CUTOFF") == INHERITED
-assert env_value(green_peer, "E2E_EXPIRED") == ""
+assert env_value(green_peer, "E2E_INHERITED") == INHERITED_WITH_CUTOFF
 green_peer.succeed(
     "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
     f"| jq -e --arg prev '{BLUE_PCR0}' --arg current '{GREEN_PCR0}' "
@@ -970,6 +1026,26 @@ for node in BLUES:
     assert env_value(node, "E2E_SECOND_KEY") == blue_second_secret
     assert env_value(node, "E2E_THIRD_KEY") == BLUE_THIRD_SECRET
 
+with subtest("blue hands off again, to orange, without a restart"):
+    # The abort names green only, so it can stay while orange answers.
+    cloud(f"ssm put-parameter --name {ABORT_PARAM} --type String --value {GREEN_PCR0}")
+    orange.start()
+    for node in BLUES:
+        node.wait_until_succeeds(
+            "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
+            f"| jq -e --arg t '{ORANGE_PCR0}' "
+            "'.migration.state == \"finalised\" and .migration.target_pcr0 == $t'",
+            timeout=900,
+        )
+    wait_enclave_healthy(orange)
+    assert secret_value(orange) == blue_secret
+    blue_handoffs = finalised_handoffs(BLUE_PCR0)
+    targets = [record["target_pcr0"] for _, record in blue_handoffs]
+    assert targets == [GREEN_PCR0, ORANGE_PCR0], targets
+    orange.shutdown()
+    # The handoff to orange minted its migration key.
+    kms_keys_before = kms_key_count()
+
 # Blue reboots onto its own untouched key long after handing off to green. This
 # is what makes rollback machinery unnecessary: a failed successor is survived by
 # leaving the predecessor running, and the predecessor is always restartable.
@@ -1005,7 +1081,7 @@ for node in (*BLUES, *GREENS):
     assert served_leaf(node, "-noout -pubkey") == tls_public_key
 assert snapshot_versions(BLUE_PCR0) == blue_snapshot
 assert snapshot_versions(GREEN_PCR0) == green_snapshot
-assert finalised_handoffs(BLUE_PCR0) == green_handoffs
+assert finalised_handoffs(BLUE_PCR0) == blue_handoffs
 
 # Object Lock protects versions, not the key. Stack garbage and blue's genuine
 # state on top of green's, then try to delete it. The emulator refuses a plain
@@ -1043,7 +1119,7 @@ for node in GREENS:
         f"| jq -e --arg prev '{BLUE_PCR0}' "
         "'.status == \"ready\" and .previous_pcr0 == $prev "
         "and (.previous_pcr0_attestation | length) > 0 "
-        "and .ancestry.complete == true'",
+        "and .genesis.pcr0 == $prev'",
         timeout=60,
     )
 assert kms_key_count() == kms_keys_before
@@ -1056,7 +1132,7 @@ for node in GREENS:
     assert waits == 1, (node.name, waits)
 
 # KMS deletion has a mandatory waiting period. Scheduling the retired blue key
-# must therefore appear as pending_deletion in green's ancestry.
+# must therefore appear as pending_deletion in green's genesis.
 cloud(
     f"kms schedule-key-deletion --key-id {shlex.quote(genesis_key)} "
     "--pending-window-in-days 7"
@@ -1067,10 +1143,8 @@ wait_enclave_healthy(green)
 green.wait_until_succeeds(
     "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
     f"| jq -e --arg key {shlex.quote(genesis_key)} "
-    "'.ancestry.complete == true "
-    "and (.ancestry.generations | length) == 1 "
-    "and .ancestry.generations[0].key_id == $key "
-    "and .ancestry.generations[0].state == \"pending_deletion\"'",
+    "'.genesis.key.id == $key "
+    "and .genesis.key.state == \"pending_deletion\"'",
     timeout=60,
 )
 
@@ -1089,37 +1163,3 @@ blue.succeed("systemctl restart enclave-start")
 wait_enclave_healthy(blue)
 assert secret_value(blue) == blue_secret
 assert snapshot_versions(BLUE_PCR0) == blue_snapshot
-
-# An inherited secret reaching its cutoff while the app runs. The cutoff is
-# baked into the image, so the node's clock is stepped to a minute before it
-# and the enclave follows through /dev/ptp0. Last on purpose: from here this
-# node disagrees with its peers about the time.
-green_peer.succeed("systemctl stop systemd-timesyncd 2>/dev/null || true")
-green_peer.succeed("date -u -s '2039-12-31 23:59:00'")
-green_peer.wait_until_succeeds(
-    "test $(curl -skf --http1.1 https://127.0.0.1/test/clock | jq .unix) -ge 2208988740",
-    timeout=30,
-)
-assert env_value(green_peer, "E2E_CUTOFF") == INHERITED
-green_peer.wait_until_succeeds(
-    "grep 'inherited secret reached its cutoff' /var/log/enclave-console.log "
-    "| grep -q e2e-cutoff",
-    timeout=150,
-)
-# The runtime relaunches the app; the second "child started" is the new process.
-green_peer.wait_until_succeeds(
-    "test \"$(tr -d '\\000' </var/log/enclave-console.log "
-    "| grep -c 'child started')\" -ge 2",
-    timeout=60,
-)
-wait_upstream_healthy(green_peer)
-assert env_value(green_peer, "E2E_CUTOFF") == ""
-# It still holds everything that was not cut off.
-assert secret_value(green_peer) == blue_secret
-assert env_value(green_peer, "E2E_SECOND_KEY") == REPLACEMENT_SECRET
-assert env_value(green_peer, "E2E_THIRD_KEY") == green_third_secret
-assert env_value(green_peer, "E2E_INHERITED") == INHERITED
-green_peer.succeed(
-    "curl -skf --http1.1 https://127.0.0.1/enclave/v1/info "
-    "| jq -e '.status == \"ready\" and .upstream_app.exited == false'"
-)

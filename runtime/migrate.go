@@ -18,14 +18,24 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	kmscmd "github.com/aws/aws-sdk-go-v2/service/kms"
+	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/fxamacker/cbor/v2"
 )
 
-// migrationPCRIndex stores the successor-PCR0 handoff commitment.
 const (
-	migrationPCRIndex          = 31
 	successorClaimSchemaV1     = "enclave.successor_claim.v1"
 	migrationChallengeSchemaV1 = "enclave.migration_challenge.v1"
+
+	// migrationReadTTL is how long served intent logs and key states are reused by default.
+	migrationReadTTL          = time.Minute
+	maxMigrationReadTTL       = 10 * time.Minute
+	minMigrationReadTTL       = time.Second // so a tiny TTL cannot turn the cache off
+	migrationReadCacheEntries = 1024
+	// unknownKeyStateTTL caps reuse of an unknown key state, so a failed read retries soon.
+	unknownKeyStateTTL = 30 * time.Second
 )
 
 // migrationAttestationPayload binds an attestation to its state namespace
@@ -58,6 +68,10 @@ type MigrationStatus struct {
 	RemainingSeconds int        `json:"remaining_seconds"`
 	AmbiguousTargets []string   `json:"ambiguous_targets,omitempty"`
 }
+
+// MigrationGeneration is the JSON body returned by GET /enclave/v1/migration:
+// one generation's intent log, each record as stored.
+type MigrationGeneration = migration.Generation
 
 // Serialize encodes "cooldown:", RemainingSeconds as a big-endian uint64,
 // "pcr0:", then the 48-byte target PCR0 (70 bytes), zero unless cooling down or eligible.
@@ -97,6 +111,7 @@ type Migrator interface {
 	)
 	AwaitCandidateHandoff(ctx context.Context) error
 
+	CurrentPCR0() string
 	PreviousPCR0Info(ctx context.Context) (*PreviousPCR0Info, error)
 
 	SetSnapshot(snapshot Snapshot)
@@ -104,6 +119,8 @@ type Migrator interface {
 	MigrationStatus(ctx context.Context) (*MigrationStatus, error)
 	CandidateInfo(ctx context.Context) (*CandidateInfo, error)
 	MigrationIntentBucket() string
+	MigrationGeneration(ctx context.Context, pcr0 string) (*MigrationGeneration, error)
+	GenesisInfo(ctx context.Context) *GenesisInfo
 }
 
 type migrator struct {
@@ -119,6 +136,10 @@ type migrator struct {
 
 	snapshot atomic.Pointer[Snapshot]
 
+	kmsAPI      KMSAPI // reads the key states /enclave/v1/info and /migration report
+	generations *ttlCache[*MigrationGeneration]
+	genesisInfo *ttlCache[*GenesisInfo] // one entry: one genesis per boot
+
 	answeredChallenge string
 	s3                S3API
 }
@@ -129,12 +150,14 @@ func NewMigrator(
 	nsm NSM,
 	ssm SSM,
 	s3 S3API,
+	kmsAPI KMSAPI,
 	migrationIntentBucketName string,
 ) (Migrator, error) {
 	m, err := newMigrator(cfg, nsm, ssm, s3, migrationIntentBucketName)
 	if err != nil {
 		return nil, err
 	}
+	m.kmsAPI = kmsAPI
 	return m, nil
 }
 
@@ -157,18 +180,25 @@ func newMigrator(
 		return nil, err
 	}
 	return &migrator{
-		cfg:    cfg,
-		nsm:    nsm,
-		pcr0:   hex.EncodeToString(pcr0),
-		ssm:    ssm,
-		intent: intent,
-		s3:     s3,
-		bucket: migrationIntentBucketName,
+		cfg:         cfg,
+		nsm:         nsm,
+		pcr0:        hex.EncodeToString(pcr0),
+		ssm:         ssm,
+		intent:      intent,
+		s3:          s3,
+		bucket:      migrationIntentBucketName,
+		generations: newTTLCache[*MigrationGeneration](migrationReadCacheEntries),
+		genesisInfo: newTTLCache[*GenesisInfo](1),
 	}, nil
 }
 
 func (m *migrator) SetSnapshot(snapshot Snapshot) {
 	m.snapshot.Store(&snapshot)
+}
+
+// CurrentPCR0 is this enclave's own PCR0, in hex.
+func (m *migrator) CurrentPCR0() string {
+	return m.pcr0
 }
 
 func (m *migrator) PreviousPCR0Info(context.Context) (*PreviousPCR0Info, error) {
@@ -181,6 +211,44 @@ func (m *migrator) PreviousPCR0Info(context.Context) (*PreviousPCR0Info, error) 
 		PCR0:        snapshot.predecessorPCR0,
 		Attestation: snapshot.transitionReceipt,
 	}, nil
+}
+
+// GenesisInfo reports the chain's first generation and its key's status, once boot has found it.
+func (m *migrator) GenesisInfo(ctx context.Context) *GenesisInfo {
+	snapshot := m.snapshot.Load()
+	if snapshot == nil {
+		return nil
+	}
+	if snapshot.genesisPCR0 == "" {
+		return nil
+	}
+	info, err := m.genesisInfo.get(ctx, snapshot.genesisPCR0,
+		func(ctx context.Context) (*GenesisInfo, time.Duration, error) {
+			genesis := &GenesisInfo{
+				PCR0: snapshot.genesisPCR0,
+				Key: migration.KMSKeyStatus{
+					ID:        snapshot.genesisKMSKeyID,
+					State:     m.describeKeyState(ctx, snapshot.genesisKMSKeyID),
+					CheckedAt: time.Now().UTC(),
+				},
+			}
+			if genesis.Key.State == keyStateUnknown {
+				return genesis, min(m.cfg.MigrationReadTTL, unknownKeyStateTTL), nil
+			}
+			return genesis, m.cfg.MigrationReadTTL, nil
+		})
+	if err != nil {
+		// The caller stopped waiting before the reading arrived.
+		return &GenesisInfo{
+			PCR0: snapshot.genesisPCR0,
+			Key: migration.KMSKeyStatus{
+				ID:        snapshot.genesisKMSKeyID,
+				State:     keyStateUnknown,
+				CheckedAt: time.Now().UTC(),
+			},
+		}
+	}
+	return info
 }
 
 func (m *migrator) CandidateInfo(ctx context.Context) (*CandidateInfo, error) {
@@ -330,6 +398,85 @@ func (m *migrator) isHandOffFinalised(ctx context.Context) (bool, error) {
 
 func (m *migrator) MigrationIntentBucket() string {
 	return m.bucket
+}
+
+// MigrationGeneration returns the intent log written by pcr0, or by this
+// enclave when pcr0 is empty, with each record as stored and the state of each
+// handed-off key. Only the HTTP handler reads it, so it is cached.
+func (m *migrator) MigrationGeneration(
+	ctx context.Context, pcr0 string,
+) (*MigrationGeneration, error) {
+	if pcr0 == "" {
+		pcr0 = m.pcr0
+	}
+	return m.generations.get(ctx, pcr0,
+		func(ctx context.Context) (*MigrationGeneration, time.Duration, error) {
+			records, err := m.intent.listRecords(ctx, pcr0)
+			if err != nil {
+				return nil, 0, err
+			}
+			// The caller picks the PCR0, so only logs that exist are kept.
+			if len(records) == 0 {
+				return &MigrationGeneration{PCR0: pcr0, Records: records}, 0, nil
+			}
+			ttl := m.cfg.MigrationReadTTL
+			for i, record := range records {
+				keyID, ok := m.handedOffKeyID(record)
+				if !ok {
+					continue
+				}
+				audit := &migration.KMSKeyStatus{
+					ID:        keyID,
+					State:     m.describeKeyState(ctx, keyID),
+					CheckedAt: time.Now().UTC(),
+				}
+				records[i].Key = audit
+				if audit.State == keyStateUnknown {
+					ttl = min(ttl, unknownKeyStateTTL)
+				}
+			}
+			return &MigrationGeneration{PCR0: pcr0, Records: records}, ttl, nil
+		})
+}
+
+// handedOffKeyID is the key a finalised record's snapshot hands its target, if it names one.
+func (m *migrator) handedOffKeyID(record migration.Record) (string, bool) {
+	entry, err := decodeMigrationIntentObject(record.Object)
+	if err != nil {
+		return "", false
+	}
+	if entry.Action != migrationIntentFinalised {
+		return "", false
+	}
+	// An undecodable snapshot names no key; verifiers ignore the record anyway.
+	snapshot, err := decodeSnapshot(m.cfg, entry.FinalisedSnapshot)
+	if err != nil {
+		return "", false
+	}
+	return snapshot.kmsKeyID, true
+}
+
+// describeKeyState reports whether keyID exists, is pending deletion, or is gone.
+func (m *migrator) describeKeyState(ctx context.Context, keyID string) string {
+	if keyID == "" {
+		return keyStateUnknown
+	}
+	out, err := m.kmsAPI.DescribeKey(ctx, &kmscmd.DescribeKeyInput{KeyId: aws.String(keyID)})
+	if err != nil {
+		var notFound *kmstypes.NotFoundException
+		if errors.As(err, &notFound) {
+			return keyStateDeleted
+		}
+		return keyStateUnknown
+	}
+	if out == nil || out.KeyMetadata == nil {
+		return keyStateUnknown
+	}
+	if out.KeyMetadata.KeyState == kmstypes.KeyStatePendingDeletion ||
+		out.KeyMetadata.KeyState == kmstypes.KeyStatePendingReplicaDeletion {
+		return keyStatePendingDeletion
+	}
+	return keyStateExists
 }
 
 func (m *migrator) advanceMigration(ctx context.Context) error {
@@ -511,6 +658,11 @@ func (m *migrator) verifyChallengeResponses(
 	if err != nil {
 		return "", err
 	}
+	abortParam := m.cfg.migrationResponseParam(m.pcr0, migrationAbortResponse)
+	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam)
+	if err != nil {
+		return "", fmt.Errorf("read migration abort: %w", err)
+	}
 
 	reject := func(response Param, err error) {
 		slog.Warn("ignoring successor attestation", "param", response.Name, "error", err)
@@ -546,6 +698,10 @@ func (m *migrator) verifyChallengeResponses(
 			continue
 		}
 
+		if strings.EqualFold(attested, abortedPCR0) {
+			continue
+		}
+
 		return attested, nil
 	}
 	return "", nil
@@ -556,14 +712,11 @@ func (m *migrator) verifyChallengeResponses(
 func (m *migrator) mayAbortMigration(
 	ctx context.Context, verifyLease func(context.Context) error, targets ...string,
 ) (bool, error) {
-	abortParam := m.cfg.migrationResponseParam(m.pcr0, migrationAbortResponse)
-	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam)
+	abortedPCR0, err := m.abortedTarget(ctx, targets...)
 	if err != nil {
-		return false, fmt.Errorf("read migration abort: %w", err)
+		return false, err
 	}
-	if abortedPCR0 == "" || !slices.ContainsFunc(targets, func(target string) bool {
-		return strings.EqualFold(abortedPCR0, target)
-	}) {
+	if abortedPCR0 == "" {
 		return false, nil
 	}
 
@@ -577,6 +730,26 @@ func (m *migrator) mayAbortMigration(
 	}
 	slog.Warn("migration abort recorded", "target_pcr0", prefix16(abortedPCR0))
 	return true, nil
+}
+
+// abortedTarget returns the target the abort parameter names, "" for none. It
+// only reads: recording an abort is the lease holder's, in mayAbortMigration.
+func (m *migrator) abortedTarget(ctx context.Context, targets ...string) (string, error) {
+	abortParam := m.cfg.migrationResponseParam(m.pcr0, migrationAbortResponse)
+	// Uncached: a cached earlier abort would hide one written during the handoff.
+	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam, WithoutCache())
+	if err != nil {
+		return "", fmt.Errorf("read migration abort: %w", err)
+	}
+	if abortedPCR0 == "" {
+		return "", nil
+	}
+	if !slices.ContainsFunc(targets, func(target string) bool {
+		return strings.EqualFold(abortedPCR0, target)
+	}) {
+		return "", nil
+	}
+	return abortedPCR0, nil
 }
 
 func (m *migrator) eligibleHandOff(ctx context.Context) (*MigrationStatus, error) {
@@ -615,15 +788,9 @@ func (m *migrator) handOffToSuccessor(
 		return err
 	}
 
-	targetPCR0, targetPCR0Bytes, err := normalizePCR0(status.TargetPCR0)
+	targetPCR0, _, err := normalizePCR0(status.TargetPCR0)
 	if err != nil {
 		return fmt.Errorf("migration intent has invalid target PCR0: %w", err)
-	}
-
-	// The finalised intent's attestation is the transition receipt, so PCR31
-	// must be committed before it.
-	if err := m.nsm.CommitPCR(migrationPCRIndex, targetPCR0Bytes); err != nil {
-		return fmt.Errorf("failed to commit new PCR0 to PCR31: %w", err)
 	}
 
 	migrationKMS, err := m.kms.CreateMigrationKMS(ctx, targetPCR0)
@@ -661,6 +828,17 @@ func (m *migrator) handOffToSuccessor(
 		migrationIntentBucketName: m.intent.bucket,
 	}
 
+	// The abort parameter was last read before this key was minted, and only a
+	// lease holder's next poll records one: re-read it so an abort written
+	// during the handoff still stops the commit.
+	aborted, err := m.abortedTarget(ctx, targetPCR0)
+	if err != nil {
+		return err
+	}
+	if aborted != "" {
+		return fmt.Errorf("%w: abort names %s", errMigrationIntentAborted, prefix16(aborted))
+	}
+
 	// Checked last: a replica that lost the lease to a peer, which may be
 	// recording an abort, must not commit.
 	if err := verifyLease(ctx); err != nil {
@@ -691,6 +869,17 @@ func (m *migrator) respondToChallenge(ctx context.Context) error {
 		return fmt.Errorf("read migration challenge: %w", err)
 	}
 	if published == "" || published == m.answeredChallenge {
+		return nil
+	}
+	// An aborted candidate answers nothing until the operator deletes the abort.
+	abortParam := m.cfg.migrationResponseParam(predecessor, migrationAbortResponse)
+	abortedPCR0, err := m.ssm.MayGet(ctx, abortParam)
+	if err != nil {
+		return fmt.Errorf("read migration abort: %w", err)
+	}
+	if strings.EqualFold(abortedPCR0, m.pcr0) {
+		slog.Warn("candidate: migration aborted, not answering the challenge",
+			"predecessor_pcr0", prefix16(predecessor))
 		return nil
 	}
 	// Answer only challenges attested by the predecessor itself.

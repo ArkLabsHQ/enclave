@@ -470,7 +470,7 @@ func TestCertManagerRenewSkipsWhenLeaseIsUnavailable(t *testing.T) {
 
 	m, _ := newCertTestManagerForStore(t, store, issuer)
 
-	writeLeaseDoc(t, s3f, leaseObjectKey(testCfg, certLeaseName), time.Now().Add(time.Hour))
+	writeLeaseDoc(t, s3f, leaseObjectKey(testCfg, certLeaseName), time.Now().Add(leaseTTL))
 
 	renewed, err := m.renewUnderLease(context.Background(), "")
 	require.NoError(t, err)

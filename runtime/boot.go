@@ -127,7 +127,7 @@ func (b *Boot) Boot(ctx context.Context) (bootState, error) {
 
 	// Reject invalid inherited secrets before creating keys or writing state.
 	inheritedSecrets, err := resolveInheritedSecrets(
-		ctx, b.cfg, b.ssm, config.secretsMetadata.Inherited, time.Now(),
+		ctx, b.cfg, b.ssm, config.secretsMetadata.Inherited,
 	)
 	if err != nil {
 		return bootState{}, err
@@ -195,6 +195,11 @@ func (b *Boot) establish(ctx context.Context, planned *plannedBoot) (bootState, 
 	if err != nil {
 		return bootState{}, err
 	}
+	// Found before anything is committed, so a chain that cannot be followed publishes nothing.
+	genesis, err := findGenesis(ctx, b.cfg, b.s3, b.nsm, config.snapshotBucket, snapshot)
+	if err != nil {
+		return bootState{}, fmt.Errorf("failed to find the genesis generation: %w", err)
+	}
 
 	kms, err := b.primaryKMS(ctx, snapshot.kmsKeyID)
 	if err != nil {
@@ -249,6 +254,7 @@ func (b *Boot) establish(ctx context.Context, planned *plannedBoot) (bootState, 
 	if err != nil {
 		return bootState{}, err
 	}
+	published.genesisPCR0, published.genesisKMSKeyID = genesis.ownerPCR0, genesis.kmsKeyID
 	return bootState{
 		kms:                       kms,
 		dek:                       &dek{key: storageKeyBytes},
@@ -530,10 +536,7 @@ func (m *migrationBoot) verifySnapshot(
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("failed to build snapshot root: %w", err)
 	}
-	if err := verifyStateReceipt(
-		b.nsm, snapshot.transitionReceipt, snapshotRoot,
-		transitionPCRs(snapshot.predecessorPCR0, config.currentPCR0),
-	); err != nil {
+	if err := snapshot.verifyTransitionReceipt(b.nsm, snapshotRoot); err != nil {
 		return Snapshot{}, fmt.Errorf("invalid transition receipt: %w", err)
 	}
 	if !strings.EqualFold(config.cfg.PreviousPCR0, snapshot.predecessorPCR0) {

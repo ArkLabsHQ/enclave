@@ -4,12 +4,18 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     aws-nitro-util.url = "github:monzo/aws-nitro-util";
+    # The tag the e2e-upgrade check hands off from, bumped on each new tag: HEAD
+    # must adopt from the tag before it, not from older ones.
+    previous-release.url = "github:ArkLabsHQ/enclave/v0.2.0";
+    # The tag pins the tag before it for its own check; keep that out of the lock.
+    previous-release.inputs.previous-release.follows = "";
   };
 
   outputs =
     {
       nixpkgs,
       aws-nitro-util,
+      previous-release,
       self,
     }:
     let
@@ -22,6 +28,9 @@
         "aarch64-linux"
         "aarch64-darwin"
       ];
+
+      # Release version, eif-selftest fails a v* tag that does not match.
+      version = "0.4.0";
 
       forSystems =
         systems: f:
@@ -41,18 +50,20 @@
             {
               runtime = pkgs.buildGoModule (finalAttrs: {
                 pname = "runtime";
-                version = "0.1.0";
-                # Only these two directories, so unrelated edits do not rebuild the runtime.
+                inherit version;
+
+                # Only these directories, so unrelated edits do not rebuild the runtime.
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
                   fileset = pkgs.lib.fileset.unions [
                     ./runtime
+                    ./internal/migration
                     ./internal/signing
                   ];
                 };
                 modRoot = "runtime";
                 subPackages = [ "cmd/runtime" ];
-                vendorHash = "sha256-nHbHserW+EkO0k9QJjhwh+DrIz6pbHLWBYy6b46Qdvs=";
+                vendorHash = "sha256-ihNEfSUllMjVadAEv1KMPULoVM3DbDmpizZCa5U4uL8=";
                 env.CGO_ENABLED = "0";
                 buildFlags = [
                   "-trimpath"
@@ -66,8 +77,8 @@
               # x86_64-linux only, like runtime: aarch64 EIFs measure correctly but
               # cannot boot. Built from nix/tests/test-app, and exposed so this repo can
               # exercise its own eif-build workflow against a real EIF.
-              eif-blue = (import ./nix/tests { inherit pkgs system self; }).eif-blue;
-              eif-green = (import ./nix/tests { inherit pkgs system self; }).eif-green;
+              eif-blue = (import ./nix/tests { inherit pkgs system self previous-release; }).eif-blue;
+              eif-green = (import ./nix/tests { inherit pkgs system self previous-release; }).eif-green;
             }
           ))
           (
@@ -76,10 +87,11 @@
               {
                 cli = pkgs.buildGoModule (finalAttrs: {
                   pname = "enclave-cli";
-                  version = "0.1.0";
+                  inherit version;
+
                   src = ./.;
                   subPackages = [ "cmd/enclave" ];
-                  vendorHash = "sha256-ZrRnAJMhtkx+rtJdW1yNK3yS38ndbRMFCUScXZDFR1M=";
+                  vendorHash = "sha256-OfYEEEcmYH7b/HhEbuIw+lklsHuKK5NOdxHHdcm6B8A=";
                   env.GOWORK = "off";
                   buildFlags = [
                     "-trimpath"
@@ -126,6 +138,7 @@
             pkgs
             system
             self
+            previous-release
             ;
         }).checks
       );

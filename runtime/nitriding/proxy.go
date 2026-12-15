@@ -4,12 +4,14 @@ package nitriding
 // https://github.com/containers/gvisor-tap-vsock/blob/main/cmd/vm/main_linux.go
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
@@ -22,6 +24,16 @@ var (
 	frameSizeLen = 2
 )
 
+// TunnelTraffic counts frames relayed over the vsock tunnel to gvproxy since
+// boot, across reconnects, and the tunnel failures that force a reconnect.
+// Bytes are frame payloads, without the 2-byte length prefix.
+var TunnelTraffic struct {
+	EgressFrames, EgressBytes   atomic.Uint64 // enclave -> host
+	EgressWriteNanos            atomic.Uint64 // time blocked writing to vsock
+	IngressFrames, IngressBytes atomic.Uint64 // host -> enclave
+	Failures                    atomic.Uint64 // tunnel setups that failed or dropped
+}
+
 // RunNetworking sets up the TAP tunnel to the host-side gvproxy, retrying
 // on failure. hostProxyPort is the vsock port gvproxy listens on (typically 1024).
 func RunNetworking(ctx context.Context, hostProxyPort uint32) {
@@ -30,6 +42,7 @@ func RunNetworking(ctx context.Context, hostProxyPort uint32) {
 		if err = setupNetworking(ctx, hostProxyPort); err == nil {
 			return
 		}
+		TunnelTraffic.Failures.Add(1)
 		elog.Printf("TAP tunnel to EC2 host failed: %v.  Restarting.", err)
 		time.Sleep(time.Second)
 	}
@@ -149,7 +162,9 @@ func rx(conn io.Writer, tap io.Reader, errCh chan error) {
 		}
 
 		binary.LittleEndian.PutUint16(buf[:frameSizeLen], uint16(n))
+		start := time.Now()
 		m, err := conn.Write(buf[:frameSizeLen+n])
+		TunnelTraffic.EgressWriteNanos.Add(uint64(time.Since(start)))
 		if err != nil {
 			errCh <- fmt.Errorf("failed to write payload to host: %w", err)
 			return
@@ -159,18 +174,22 @@ func rx(conn io.Writer, tap io.Reader, errCh chan error) {
 			errCh <- fmt.Errorf("wrote %d instead of %d bytes to host", m, n)
 			return
 		}
+		TunnelTraffic.EgressFrames.Add(1)
+		TunnelTraffic.EgressBytes.Add(uint64(n))
 	}
 }
 
 func tx(conn io.Reader, tap io.Writer, errCh chan error) {
 	elog.Println("Waiting for frames from host.")
+	// Buffer reads so one vsock read can batch multiple frames.
+	hostFrames := bufio.NewReaderSize(conn, 256<<10)
 	buf := make(
 		[]byte,
 		frameSizeLen+frameLen,
 	) // Two bytes for the frame length plus the frame itself
 
 	for {
-		n, err := io.ReadFull(conn, buf[:frameSizeLen])
+		n, err := io.ReadFull(hostFrames, buf[:frameSizeLen])
 		if err != nil {
 			errCh <- fmt.Errorf("failed to read length from host: %w", err)
 			return
@@ -181,7 +200,7 @@ func tx(conn io.Reader, tap io.Writer, errCh chan error) {
 		}
 		size := int(binary.LittleEndian.Uint16(buf[:frameSizeLen]))
 
-		n, err = io.ReadFull(conn, buf[frameSizeLen:size+frameSizeLen])
+		n, err = io.ReadFull(hostFrames, buf[frameSizeLen:size+frameSizeLen])
 		if err != nil {
 			errCh <- fmt.Errorf("failed to read payload from host: %w", err)
 			return
@@ -190,6 +209,8 @@ func tx(conn io.Reader, tap io.Writer, errCh chan error) {
 			errCh <- fmt.Errorf("expected payload of size %d but got %d", size, n)
 			return
 		}
+		TunnelTraffic.IngressFrames.Add(1)
+		TunnelTraffic.IngressBytes.Add(uint64(n))
 
 		m, err := tap.Write(buf[frameSizeLen : n+frameSizeLen])
 		if err != nil {

@@ -3,9 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/fxamacker/cbor/v2"
 )
 
@@ -20,7 +19,7 @@ const (
 	snapshotObjectPrefix   = "snapshot/"
 	snapshotObjectSchemaV1 = "enclave.snapshot_object.v1"
 	snapshotSchemaV1       = "enclave.snapshot.v1"
-	snapshotRootDomainV1   = "enclave.snapshot_root.v1\x00" // SHA256 domain separator
+	snapshotRootDomainV1   = migration.SnapshotRootDomainV1 // SHA256 domain separator
 
 	purposeStateOrigin = "enclave.state_origin"
 )
@@ -45,6 +44,10 @@ type Snapshot struct {
 
 	// Empty at genesis; excluded from the root it attests.
 	transitionReceipt string
+
+	// Found at boot by following predecessors; never encoded or attested.
+	genesisPCR0     string
+	genesisKMSKeyID string
 }
 
 type snapshotRootPayloadV1 struct {
@@ -89,24 +92,11 @@ func (s Snapshot) verifyOriginReceipt(nsm NSM, receipt string, root []byte) erro
 	)
 }
 
-// PCR31 must commit to the owner even if predecessor and owner are equal;
-// otherwise an attestation with no handoff commitment could pass.
-func transitionPCRs(predecessorPCR0 string, owner []byte) map[uint]string {
-	return map[uint]string{
-		0:                 predecessorPCR0,
-		migrationPCRIndex: hex.EncodeToString(pcrExtendFromZero(owner)),
-	}
-}
-
-// verifyStateReceipt checks a transition receipt: the attestation of the
-// predecessor's finalised intent, with the expected PCRs and snapshot root.
-func verifyStateReceipt(
-	nsm NSM,
-	receiptB64 string,
-	expectedSnapshotRoot []byte,
-	expectedPCRs map[uint]string,
-) error {
-	result, err := nsm.VerifyAttestationDocument(receiptB64, expectedPCRs)
+// verifyTransitionReceipt binds the predecessor's finalised intent to this snapshot.
+func (s Snapshot) verifyTransitionReceipt(nsm NSM, root []byte) error {
+	result, err := nsm.VerifyAttestationDocument(
+		s.transitionReceipt, map[uint]string{0: s.predecessorPCR0},
+	)
 	if err != nil {
 		return err
 	}
@@ -114,7 +104,16 @@ func verifyStateReceipt(
 	if err := cbor.Unmarshal(result.Document.UserData, &intent); err != nil {
 		return fmt.Errorf("decode attested migration intent: %w", err)
 	}
-	if !bytes.Equal(intent.FinalisedSnapshotRoot, expectedSnapshotRoot) {
+	switch {
+	case intent.Schema != migrationIntentSchemaV1:
+		return fmt.Errorf("unexpected transition receipt schema %q", intent.Schema)
+	case intent.Action != migrationIntentFinalised:
+		return errors.New("attested migration intent is not finalised")
+	case intent.TargetPCR0 != s.ownerPCR0:
+		return errors.New("attested migration intent targets another PCR0")
+	case intent.BucketName != s.migrationIntentBucketName:
+		return errors.New("attested migration intent names another bucket")
+	case !bytes.Equal(intent.FinalisedSnapshotRoot, root):
 		return errors.New("attested migration intent finalises another snapshot")
 	}
 	return nil
@@ -268,14 +267,7 @@ func parseSnapshotObject(cfg *Config, nsm NSM, body []byte) (Snapshot, error) {
 		}
 		return snapshot, nil
 	}
-	_, owner, err := normalizePCR0(snapshot.ownerPCR0)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if err := verifyStateReceipt(
-		nsm, snapshot.transitionReceipt, root,
-		transitionPCRs(snapshot.predecessorPCR0, owner),
-	); err != nil {
+	if err := snapshot.verifyTransitionReceipt(nsm, root); err != nil {
 		return Snapshot{}, fmt.Errorf("invalid transition receipt: %w", err)
 	}
 	return snapshot, nil
@@ -296,10 +288,7 @@ func (s Snapshot) root(cfg *Config) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.New()
-	h.Write([]byte(snapshotRootDomainV1))
-	h.Write(raw)
-	return h.Sum(nil), nil
+	return migration.SnapshotRoot(raw), nil
 }
 
 func (s Snapshot) encode(cfg *Config) ([]byte, error) {
@@ -376,4 +365,36 @@ func decodeSnapshot(cfg *Config, raw []byte) (Snapshot, error) {
 		tlsKeyCiphertext:          base64.StdEncoding.EncodeToString(doc.TLSKeyCiphertext),
 		migrationIntentBucketName: doc.Bucket,
 	}, nil
+}
+
+// findGenesis follows predecessors through verified snapshots to the one that has none.
+func findGenesis(
+	ctx context.Context, cfg *Config, s3api S3API, nsm NSM, bucket string, current Snapshot,
+) (Snapshot, error) {
+	visited := map[string]bool{current.ownerPCR0: true}
+	for current.predecessorPCR0 != "" {
+		if current.predecessorKMSKeyID == "" {
+			return Snapshot{}, fmt.Errorf("%s names no predecessor key",
+				prefix16(current.ownerPCR0))
+		}
+		if visited[current.predecessorPCR0] {
+			return Snapshot{}, fmt.Errorf("ancestor chain returns to %s",
+				prefix16(current.predecessorPCR0))
+		}
+		visited[current.predecessorPCR0] = true
+
+		predecessor, err := readSnapshot(ctx, cfg, s3api, nsm, bucket, current.predecessorPCR0)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if predecessor == nil {
+			return Snapshot{}, fmt.Errorf("no snapshot for %s", prefix16(current.predecessorPCR0))
+		}
+		if predecessor.kmsKeyID != current.predecessorKMSKeyID {
+			return Snapshot{}, fmt.Errorf("snapshot of %s has unexpected KMS key ID",
+				prefix16(current.predecessorPCR0))
+		}
+		current = *predecessor
+	}
+	return current, nil
 }

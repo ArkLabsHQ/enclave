@@ -2,6 +2,7 @@
   pkgs,
   system,
   self,
+  previous-release,
 }:
 let
   lib = pkgs.lib;
@@ -215,7 +216,7 @@ let
     env_var = "E2E_THIRD_KEY";
   };
 
-  # The fixed five-node topology makes the AWS node's test-VLAN address stable.
+  # The fixed six-node topology makes the AWS node's test-VLAN address stable.
   # Using it directly avoids depending on gvproxy forwarding /etc/hosts entries.
   commonEifEnv = {
     ENCLAVE_DEV = "true";
@@ -230,31 +231,13 @@ let
     ENCLAVE_METRICS = "true";
     ENCLAVE_OTEL_ENDPOINT_ENV = "APP_OTEL_ENDPOINT";
     ENCLAVE_OTEL_TOKEN_ENV = "APP_OTEL_TOKEN";
-    # e2e.py places the inherited values in SSM, hex-encoded; each hash pin is
-    # the SHA-256 of "inherited-from-outside". The first has no cutoff, so it is
-    # only verified. The second is already past its cutoff. The third's cutoff
-    # is reached when e2e.py steps a node's clock to just before it, so the
-    # restart-without-the-secret path runs for real.
+    # The pin is the SHA-256 of "inherited-from-outside" plus the app's ":<unix-ts>".
     ENCLAVE_INHERIT_SECRETS_CONFIG = builtins.toJSON [
       {
         name = "e2e-inherited";
         env_var = "E2E_INHERITED";
         type = "hash";
-        value = [ "9b6acc38580f4e35c1b3eccea0b489bf119e13c8b1cd0b6d3f8866ae51d98d22" ];
-      }
-      {
-        name = "e2e-expired";
-        env_var = "E2E_EXPIRED";
-        type = "hash";
-        value = [ "9b6acc38580f4e35c1b3eccea0b489bf119e13c8b1cd0b6d3f8866ae51d98d22" ];
-        cutoff = "2020-01-01T00:00:00Z";
-      }
-      {
-        name = "e2e-cutoff";
-        env_var = "E2E_CUTOFF";
-        type = "hash";
-        value = [ "9b6acc38580f4e35c1b3eccea0b489bf119e13c8b1cd0b6d3f8866ae51d98d22" ];
-        cutoff = "2040-01-01T00:00:00Z";
+        value = [ "9b6acc38580f4e35c1b3eccea0b489bf119e13c8b1cd0b6d3f8866ae51d98d22:1798761600" ];
       }
     ];
 
@@ -271,18 +254,21 @@ let
     AWS_RESPONSE_CHECKSUM_VALIDATION = "when_required";
   };
 
+  # flake is the one whose lib.buildEif, and so whose runtime, builds the EIF.
   mkTestEif =
-    env:
-    self.lib.buildEif {
+    flake: env:
+    flake.lib.buildEif {
       inherit pkgs;
       app = testApp;
       overrideAllowlist = [ "E2E_OVERRIDE" ];
       env = commonEifEnv // env;
     };
 
-  blueEif = mkTestEif {
+  eifPCR0 = eif: lib.toLower (builtins.fromJSON (builtins.readFile "${eif}/pcr.json")).PCR0;
+
+  blueEnv = {
     ENCLAVE_PREVIOUS_PCR0 = "genesis";
-    ENCLAVE_TEST_SALT = "blue";
+    E2E_TEST_SALT = "blue";
     ENCLAVE_SECRETS_CONFIG = builtins.toJSON [
       signingSecret
       secondSecret
@@ -301,11 +287,12 @@ let
       ]
     );
   };
-  bluePCR0 = lib.toLower (builtins.fromJSON (builtins.readFile "${blueEif}/pcr.json")).PCR0;
+  blueEif = mkTestEif self blueEnv;
+  bluePCR0 = eifPCR0 blueEif;
 
-  greenEif = mkTestEif {
-    ENCLAVE_PREVIOUS_PCR0 = bluePCR0;
-    ENCLAVE_TEST_SALT = "green";
+  greenEnv = previousPCR0: {
+    ENCLAVE_PREVIOUS_PCR0 = previousPCR0;
+    E2E_TEST_SALT = "green";
     ENCLAVE_SECRETS_CONFIG = builtins.toJSON [
       signingSecret
       thirdSecret
@@ -323,7 +310,18 @@ let
       ]
     );
   };
-  greenPCR0 = lib.toLower (builtins.fromJSON (builtins.readFile "${greenEif}/pcr.json")).PCR0;
+  greenEif = mkTestEif self (greenEnv bluePCR0);
+  greenPCR0 = eifPCR0 greenEif;
+
+  # A second successor of blue, so one blue boot can hand off twice.
+  orangeEif = mkTestEif self (greenEnv bluePCR0 // { E2E_TEST_SALT = "orange"; });
+  orangePCR0 = eifPCR0 orangeEif;
+
+  # Blue as previous-release builds it, with that tag's runtime, and the
+  # green that must adopt from it.
+  releaseBlueEif = mkTestEif previous-release blueEnv;
+  releaseBluePCR0 = eifPCR0 releaseBlueEif;
+  upgradeGreenEif = mkTestEif self (greenEnv releaseBluePCR0);
 
   mkEnclaveNode =
     eif:
@@ -620,6 +618,7 @@ in
         blue_peer = mkEnclaveNode blueEif;
         green = mkEnclaveNode greenEif;
         green_peer = mkEnclaveNode greenEif;
+        orange = mkEnclaveNode orangeEif;
       };
       # e2e.py verifies response signatures with Ed25519.
       extraPythonPackages = p: [ p.cryptography ];
@@ -627,12 +626,29 @@ in
         ''
           BLUE_PCR0 = ${builtins.toJSON bluePCR0}
           GREEN_PCR0 = ${builtins.toJSON greenPCR0}
+          ORANGE_PCR0 = ${builtins.toJSON orangePCR0}
           AWS_NODE_IP = ${builtins.toJSON awsNodeIP}
           MIGRATION_COOLDOWN_SECONDS = ${toString migrationCooldownSeconds}
         ''
         + builtins.readFile ./helpers.py
         + "\n"
         + builtins.readFile ./e2e.py;
+    };
+
+    e2e-upgrade = pkgs.testers.runNixOSTest {
+      name = "enclave-runtime-e2e-upgrade";
+      nodes = {
+        aws = awsNode;
+        blue = mkEnclaveNode releaseBlueEif;
+        green = mkEnclaveNode upgradeGreenEif;
+      };
+      testScript =
+        ''
+          BLUE_PCR0 = ${builtins.toJSON releaseBluePCR0}
+        ''
+        + builtins.readFile ./helpers.py
+        + "\n"
+        + builtins.readFile ./upgrade.py;
     };
   };
 

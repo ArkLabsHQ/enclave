@@ -2,6 +2,8 @@ module github.com/ArkLabsHQ/enclave/examples/proxy
 
 go 1.25.0
 
+replace github.com/ArkLabsHQ/enclave/internal/migration => ../../internal/migration
+
 replace github.com/ArkLabsHQ/enclave/internal/signing => ../../internal/signing
 
 replace github.com/ArkLabsHQ/enclave/runtime => ../../runtime
@@ -17,6 +19,7 @@ require (
 )
 
 require (
+	github.com/ArkLabsHQ/enclave/internal/migration v0.0.0-00010101000000-000000000000 // indirect
 	github.com/ArkLabsHQ/enclave/internal/signing v0.0.0-00010101000000-000000000000 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.43.3 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.8 // indirect

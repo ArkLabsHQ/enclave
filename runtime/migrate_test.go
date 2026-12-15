@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/hf/nsm/request"
@@ -28,7 +29,7 @@ func TestMigratorPreviousPCR0Info(t *testing.T) {
 		m, err := NewMigrator(
 			successorTestCfg(previous),
 			kmsTestNSMWithPCR0(t, infoPCR0Bytes), NewSSM(&fakeSSM{err: errors.New("ssm down")}),
-			s3f, migrationIntentTestBucket,
+			s3f, newFakeKMS(), migrationIntentTestBucket,
 		)
 		require.NoError(t, err)
 		return m
@@ -55,6 +56,29 @@ func TestMigratorPreviousPCR0Info(t *testing.T) {
 	info, err = successor.PreviousPCR0Info(ctx)
 	require.NoError(t, err)
 	require.Equal(t, &PreviousPCR0Info{PCR0: predecessor, Attestation: "transition"}, info)
+}
+
+// A caller that stops waiting for KMS still gets the genesis, its key state unknown.
+func TestMigratorGenesisInfoReportsUnknownWhenCallerStops(t *testing.T) {
+	kms := newFakeKMS()
+	m := &migrator{cfg: testCfg, kmsAPI: kms, genesisInfo: newTTLCache[*GenesisInfo](1)}
+	m.SetSnapshot(Snapshot{genesisPCR0: "genesis", genesisKMSKeyID: "genesis-key"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Holding the fake's lock keeps KMS from answering before the caller gives up.
+	kms.mu.Lock()
+	defer kms.mu.Unlock()
+
+	got := m.GenesisInfo(ctx)
+
+	require.NotNil(t, got)
+	want := &GenesisInfo{
+		PCR0: "genesis",
+		Key: migration.KMSKeyStatus{
+			ID: "genesis-key", State: keyStateUnknown, CheckedAt: got.Key.CheckedAt,
+		},
+	}
+	require.Equal(t, want, got)
 }
 
 func TestMigratorMigrationStatus(t *testing.T) {
@@ -227,14 +251,16 @@ func TestHandOffToSuccessor(t *testing.T) {
 	ctx := context.Background()
 	setup := func(t *testing.T, opts ...func(*startMigrationFixture)) *startMigrationFixture {
 		t.Helper()
-		session := newFakeNSM(t).withPCRs(map[uint][]byte{
-			0:                 oldPCR0,
-			migrationPCRIndex: make([]byte, 48),
-		}).session
+		session := newFakeNSM(t).withPCRs(map[uint][]byte{0: oldPCR0}).session
 		nsm := &nsmW{nsm: session.nsm}
 		ssmf := &fakeSSM{params: map[string]string{}}
 		ssm := NewSSM(ssmf)
 		s3f := newFakeS3()
+		// The predecessor's genesis snapshot, which the successor's genesis lookup follows.
+		predecessorState := &snapshotTestFixture{s3f: s3f, signer: session.nsm}
+		predecessorState.seed(t, oldPCR0, predecessorState.body(
+			t, testGenerationSnapshot(oldPCR0, nil, "old-key"), nil,
+		), time.Now())
 		kmsf := newFakeKMS()
 		sts := &fakeSTS{arn: testRoleARN}
 		fx := &startMigrationFixture{
@@ -295,7 +321,7 @@ func TestHandOffToSuccessor(t *testing.T) {
 		require.Empty(t, fx.s3f.objects[snapshotObjectKey(newPCR0)])
 	}
 
-	t.Run("happy path commits raw PCR0 and predecessor validates", func(t *testing.T) {
+	t.Run("records a locked handoff that the target adopts", func(t *testing.T) {
 		fx := setup(t)
 		request(t, fx, newPCR0)
 		// Scope the assertions below to finalise alone; initiation has its own
@@ -306,13 +332,12 @@ func TestHandOffToSuccessor(t *testing.T) {
 		err := fx.m.handOffToSuccessor(ctx, leaseHeld)
 
 		require.NoError(t, err)
-		require.Empty(t, fx.ssmf.calls, "finalise reads nothing from SSM")
+		require.Equal(t,
+			[]string{fx.m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse)},
+			fx.ssmf.calls,
+			"finalise reads only the abort parameter",
+		)
 		require.Equal(t, before, fx.ssmf.params, "finalise writes nothing to SSM")
-
-		extend := requireExtendPCR(t, fx.session, migrationPCRIndex)
-		require.Equal(t, newPCR0Bytes, extend.Data)
-		require.Equal(t, pcrExtendFromZero(newPCR0Bytes), fx.session.pcrs[migrationPCRIndex])
-		require.True(t, fx.session.locks[migrationPCRIndex])
 
 		status, err := fx.m.MigrationStatus(ctx)
 		require.NoError(t, err)
@@ -455,17 +480,6 @@ func TestHandOffToSuccessor(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Equal(t, migrationKeyID, handoff(t, fx).kmsKeyID)
-	})
-
-	t.Run("fails when PCR31 already committed to another target", func(t *testing.T) {
-		fx := setup(t)
-		fx.session.pcrs[migrationPCRIndex] = pcrExtendFromZero(bytes.Repeat([]byte{0xee}, 48))
-		request(t, fx, newPCR0)
-
-		err := fx.m.handOffToSuccessor(ctx, leaseHeld)
-
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "failed to commit new PCR0")
 	})
 
 	t.Run("fails when migration KMS creation fails", func(t *testing.T) {
@@ -954,6 +968,21 @@ func TestMayRecordMigrationTakesTheFirstValidAnswer(t *testing.T) {
 		require.Contains(t, candidates, status.TargetPCR0)
 		require.Equal(t, uint64(1), status.Sequence)
 	})
+
+	t.Run("an aborted candidate's answer records nothing", func(t *testing.T) {
+		m, fx, own, challenge := setup(t)
+		aborted := strings.Repeat("cd", 48)
+		answer(t, m, fx, own, aborted, challenge)
+		require.NoError(t, m.ssm.Set(
+			ctx, m.cfg.migrationResponseParam(own, migrationAbortResponse), aborted,
+		))
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		status, err := m.MigrationStatus(ctx)
+		require.NoError(t, err)
+		require.Equal(t, &MigrationStatus{State: migrationStateNone, SourcePCR0: own}, status)
+	})
 }
 
 func TestMayRecordMigrationTargetsTheAttestedPCR0(t *testing.T) {
@@ -1032,10 +1061,7 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 	ctx := context.Background()
 	setup := func(t *testing.T) (*migrator, *fakeSSM, *fakeNSMSession) {
 		t.Helper()
-		session := newFakeNSM(t).withPCRs(map[uint][]byte{
-			0:                 oldPCR0,
-			migrationPCRIndex: make([]byte, 48),
-		}).session
+		session := newFakeNSM(t).withPCRs(map[uint][]byte{0: oldPCR0}).session
 		nsm := &nsmW{nsm: session.nsm}
 		ssmf := &fakeSSM{params: map[string]string{}}
 		m, err := newMigrator(
@@ -1077,6 +1103,54 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 	}
 	// released counts the handoffs m has released, whatever became of them.
 	released := func(m *migrator) int { return finalisedIntentCount(m.intent.s3.(*fakeS3)) }
+
+	t.Run("an abort written during the handoff stops the commit", func(t *testing.T) {
+		m, ssmf, session := setup(t)
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		answer(t, m, session, newPCR0)
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		// The abort lands while the key is being minted: absent on the eligible
+		// round's first read, named on the re-read before the commit.
+		ssmf.getSeq = map[string][]string{
+			m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse): {"", newPCR0},
+		}
+
+		require.ErrorIs(t,
+			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
+		)
+		require.Zero(t, released(m), "a late abort must stop the handoff before it releases")
+
+		// Nothing is lost: the next round records the abort as it always would.
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		status, err := m.MigrationStatus(ctx)
+		require.NoError(t, err)
+		require.Equal(t, migrationStateAborted, status.State)
+	})
+
+	t.Run("an abort replacing an earlier one is not hidden by the cache", func(t *testing.T) {
+		m, ssmf, session := setup(t)
+		m.ssm = NewSSMTTLCache(m.ssm, time.Minute) // as production wraps it
+
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+		answer(t, m, session, newPCR0)
+		require.NoError(t, advanceMigrationForTest(t, ctx, m))
+
+		// The abort still names an earlier candidate on the eligible round's first
+		// read, and names this target by the re-read before the commit.
+		earlierTarget := strings.Repeat("ef", 48)
+		ssmf.getSeq = map[string][]string{
+			m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse): {
+				earlierTarget, newPCR0,
+			},
+		}
+
+		require.ErrorIs(t,
+			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
+		)
+		require.Zero(t, released(m), "a cached abort must not let the handoff release")
+	})
 
 	t.Run("a candidate answering is the whole trigger", func(t *testing.T) {
 		m, _, session := setup(t)
@@ -1418,7 +1492,7 @@ func TestCandidateChecksChallengeBeforeAnswering(t *testing.T) {
 	// adopts returns the PCR0 the predecessor adopts from response to nonce.
 	adopts := func(t *testing.T, fx *migrationIntentFixture, response string, nonce []byte) string {
 		t.Helper()
-		issuer := &migrator{cfg: cfg, nsm: fx.nsm, pcr0: predecessor}
+		issuer := &migrator{cfg: cfg, nsm: fx.nsm, pcr0: predecessor, ssm: NewSSM(&fakeSSM{})}
 		target, err := issuer.verifyChallengeResponses(
 			ctx, &migrationChallenge{Nonce: nonce}, []Param{{Name: "response", Value: response}},
 		)
@@ -1495,9 +1569,6 @@ type startMigrationFixture struct {
 
 func requireNoMigrationSideEffects(t *testing.T, fx *startMigrationFixture) {
 	t.Helper()
-	require.Equal(t, make([]byte, 48), fx.session.pcrs[migrationPCRIndex])
-	require.False(t, fx.session.locks[migrationPCRIndex])
-
 	fx.kmsf.mu.Lock()
 	require.Empty(t, fx.kmsf.keys)
 	require.Empty(t, fx.kmsf.blobs)
@@ -1901,4 +1972,86 @@ func TestMigrationStatusSerialize(t *testing.T) {
 	}
 	_, err := (&MigrationStatus{State: migrationStateCoolingDown, TargetPCR0: "ab"}).Serialize()
 	require.Error(t, err)
+}
+
+// A candidate named by the abort parameter leaves the challenge unanswered.
+func TestCandidateAnswersUnlessAborted(t *testing.T) {
+	candidate := strings.Repeat("ab", 48)
+	for _, tc := range []struct {
+		name string
+		// abort is the operator's abort parameter.
+		abort string
+		// want is the target the predecessor adopts.
+		want string
+	}{
+		{name: "no abort", want: candidate},
+		{name: "abort names another target", abort: strings.Repeat("cd", 48), want: candidate},
+		{name: "abort names the candidate", abort: candidate, want: ""},
+		{name: "abort in upper case", abort: strings.ToUpper(candidate), want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, adoptedAfterCandidatePoll(t, tc.abort))
+		})
+	}
+}
+
+// Deleting the abort parameter is all it takes to resume the candidate.
+func TestAbortedCandidateAnswersOnceAbortDeleted(t *testing.T) {
+	ctx := context.Background()
+	fx := newMigrationIntentFixture(t)
+	ssmf := &fakeSSM{params: map[string]string{}}
+	predecessor := strings.Repeat("11", 48)
+	cfg := successorTestCfg(predecessor)
+	m := &migrator{cfg: cfg, nsm: fx.nsm, pcr0: fx.source, ssm: NewSSM(ssmf)}
+	issuer := successorMigrator(t, cfg, fx.signer, mustDecodeHex(t, predecessor))
+	issuer.pcr0, issuer.ssm = predecessor, m.ssm
+	abort := cfg.migrationResponseParam(predecessor, migrationAbortResponse)
+	_, err := issuer.issueMigrationChallenge(ctx)
+	require.NoError(t, err)
+	require.NoError(t, m.respondToChallenge(ctx))
+
+	// The operator aborts and the predecessor rotates: the old answer is stale.
+	ssmf.params[abort] = fx.source
+	challenge, err := issuer.issueMigrationChallenge(ctx)
+	require.NoError(t, err)
+	require.NoError(t, m.respondToChallenge(ctx))
+	responses, err := issuer.ssm.ListParams(ctx, cfg.migrationResponseParam(predecessor, ""))
+	require.NoError(t, err)
+	adopted, err := issuer.verifyChallengeResponses(ctx, challenge, responses)
+	require.NoError(t, err)
+	require.Empty(t, adopted)
+
+	// With the abort deleted the candidate answers the same challenge.
+	delete(ssmf.params, abort)
+	require.NoError(t, m.respondToChallenge(ctx))
+	responses, err = issuer.ssm.ListParams(ctx, cfg.migrationResponseParam(predecessor, ""))
+	require.NoError(t, err)
+	adopted, err = issuer.verifyChallengeResponses(ctx, challenge, responses)
+	require.NoError(t, err)
+	require.Equal(t, fx.source, adopted)
+}
+
+// adoptedAfterCandidatePoll sets the abort parameter, polls once as the candidate
+// and returns the target the predecessor adopts.
+func adoptedAfterCandidatePoll(t *testing.T, abort string) string {
+	t.Helper()
+	ctx := context.Background()
+	fx := newMigrationIntentFixture(t)
+	ssmf := &fakeSSM{params: map[string]string{}}
+	predecessor := strings.Repeat("11", 48)
+	cfg := successorTestCfg(predecessor)
+	m := &migrator{cfg: cfg, nsm: fx.nsm, pcr0: fx.source, ssm: NewSSM(ssmf)}
+	issuer := successorMigrator(t, cfg, fx.signer, mustDecodeHex(t, predecessor))
+	issuer.pcr0, issuer.ssm = predecessor, m.ssm
+	challenge, err := issuer.issueMigrationChallenge(ctx)
+	require.NoError(t, err)
+	ssmf.params[cfg.migrationResponseParam(predecessor, migrationAbortResponse)] = abort
+
+	require.NoError(t, m.respondToChallenge(ctx))
+
+	responses, err := issuer.ssm.ListParams(ctx, cfg.migrationResponseParam(predecessor, ""))
+	require.NoError(t, err)
+	adopted, err := issuer.verifyChallengeResponses(ctx, challenge, responses)
+	require.NoError(t, err)
+	return adopted
 }

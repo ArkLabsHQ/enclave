@@ -200,7 +200,8 @@ func readObjectRetention(
 		Key:       aws.String(key),
 		VersionId: aws.String(versionID),
 	})
-	if isUnlockedObject(err) {
+	// S3's answer for an unlocked version; a refusal falls through as an error.
+	if s3ErrorCode(err) == "NoSuchObjectLockConfiguration" {
 		return none, false, nil
 	}
 	if err != nil {

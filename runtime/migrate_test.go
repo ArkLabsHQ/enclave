@@ -1681,14 +1681,14 @@ func TestMigrationGraphWalkAllowlist(t *testing.T) {
 		m.SetSnapshot(Snapshot{genesisPCR0: genesisHex})
 
 		require.NoError(t, m.RefreshMigrationGraph(ctx))
+		allowlist := m.generationAllowlist.Load()
+		require.NotNil(t, allowlist)
 		require.Equal(t, map[string]bool{
 			genesisHex:     true,
 			gen1Hex:        true,
 			abortedForkHex: true,
 			gen2Hex:        true,
-		}, m.allowed)
-		require.False(t, m.allowed[pendingHex])
-		require.False(t, m.allowed[forgedHex])
+		}, *allowlist)
 	})
 
 	t.Run("cycle terminates", func(t *testing.T) {
@@ -1840,10 +1840,7 @@ func TestRefreshMigrationGraphLoop(t *testing.T) {
 		return s3c.listErrors.Load() > 0
 	}, 2*time.Second, 10*time.Millisecond)
 
-	m.allowedMu.RLock()
-	stillHasGenesis := m.allowed[genesisHex]
-	m.allowedMu.RUnlock()
-	require.True(t, stillHasGenesis)
+	require.True(t, (*m.generationAllowlist.Load())[genesisHex])
 	_, err = m.MigrationGeneration(context.Background(), forkHex)
 	require.ErrorIs(t, err, errMigrationGenerationNotFound)
 

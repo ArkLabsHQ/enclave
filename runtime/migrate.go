@@ -16,7 +16,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -141,10 +140,8 @@ type migrator struct {
 	intent     *migrationIntentLog
 	bucket     string
 
-	snapshot atomic.Pointer[Snapshot]
-
-	allowedMu sync.RWMutex
-	allowed   map[string]bool // nil until initial migration graph walk completes
+	snapshot            atomic.Pointer[Snapshot]
+	generationAllowlist atomic.Pointer[map[string]bool] // nil until initial walk completes
 
 	kmsAPI          KMSAPI // reads the key states /enclave/v1/info and /migration report
 	generations     *ttlCache[*MigrationGeneration]
@@ -459,10 +456,11 @@ func (m *migrator) RefreshMigrationGraph(ctx context.Context) error {
 	if m.pcr0 != "" {
 		reached[m.pcr0] = true
 	}
-	m.allowedMu.Lock()
-	maps.Copy(reached, m.allowed)
-	m.allowed = reached
-	m.allowedMu.Unlock()
+	// Single writer: boot finishes before refreshMigrationGraph starts.
+	if previous := m.generationAllowlist.Load(); previous != nil {
+		maps.Copy(reached, *previous)
+	}
+	m.generationAllowlist.Store(&reached)
 	return nil
 }
 
@@ -476,14 +474,11 @@ func (m *migrator) MigrationGeneration(
 		pcr0 = m.pcr0
 	}
 	pcr0 = strings.ToLower(pcr0)
-	m.allowedMu.RLock()
-	ready := m.allowed != nil
-	allowed := m.allowed[pcr0]
-	m.allowedMu.RUnlock()
-	if !ready {
+	allowlist := m.generationAllowlist.Load()
+	if allowlist == nil {
 		return nil, fmt.Errorf("%w: migration graph not ready", errMigrationIntentStoreUnavailable)
 	}
-	if !allowed {
+	if !(*allowlist)[pcr0] {
 		return nil, errMigrationGenerationNotFound
 	}
 	return m.generations.get(ctx, pcr0,

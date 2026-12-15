@@ -1568,7 +1568,7 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 
 	t.Run("zero-record allowlisted generation is cached", func(t *testing.T) {
 		deadEnd := strings.Repeat("34", 48)
-		m.allowed[deadEnd] = true
+		(*m.generationAllowlist.Load())[deadEnd] = true
 
 		readsBefore := s3c.reads.Load()
 		rr1 := httptest.NewRecorder()
@@ -1594,7 +1594,7 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	// state; the log is reused for migrationReadTTL.
 	t.Run("a handoff carries its key's state, cached", func(t *testing.T) {
 		targetPCR0 := strings.Repeat("56", 48)
-		m.allowed[targetPCR0] = true
+		(*m.generationAllowlist.Load())[targetPCR0] = true
 		targetKMSKeyID := "successor-key"
 		finalisationRecord := fx.finalised(t, 2,
 			fx.handoff(t, strings.Repeat("78", 48), targetKMSKeyID))
@@ -1639,7 +1639,7 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	// An unknown key state is usually a failed read, not an answer.
 	t.Run("a log with an unknown key state is reused briefly", func(t *testing.T) {
 		targetPCR0 := strings.Repeat("9a", 48)
-		m.allowed[targetPCR0] = true
+		(*m.generationAllowlist.Load())[targetPCR0] = true
 		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
 			fx.finalised(t, 2, fx.handoff(t, strings.Repeat("bc", 48), "unreadable-key")),
 			time.Now().UTC())

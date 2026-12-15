@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +38,10 @@ const (
 	migrationReadCacheEntries = 1024
 	// unknownKeyStateTTL caps reuse of an unknown key state, so a failed read retries soon.
 	unknownKeyStateTTL = 30 * time.Second
+
+	migrationGraphRefreshInterval    = 5 * time.Minute
+	maxMigrationGraphRefreshInterval = 10 * time.Minute
+	minMigrationGraphRefreshInterval = 10 * time.Second
 )
 
 // migrationAttestationPayload binds an attestation to its state namespace
@@ -120,6 +126,7 @@ type Migrator interface {
 	CandidateInfo(ctx context.Context) (*CandidateInfo, error)
 	MigrationIntentBucket() string
 	MigrationGeneration(ctx context.Context, pcr0 string) (*MigrationGeneration, error)
+	RefreshMigrationGraph(ctx context.Context) error
 	GenesisInfo(ctx context.Context) *GenesisInfo
 }
 
@@ -135,6 +142,9 @@ type migrator struct {
 	bucket     string
 
 	snapshot atomic.Pointer[Snapshot]
+
+	allowedMu sync.RWMutex
+	allowed   map[string]bool // nil until initial migration graph walk completes
 
 	kmsAPI          KMSAPI // reads the key states /enclave/v1/info and /migration report
 	generations     *ttlCache[*MigrationGeneration]
@@ -435,24 +445,52 @@ func (m *migrator) MigrationIntentBucket() string {
 	return m.bucket
 }
 
+// RefreshMigrationGraph walks finalised handoffs from genesis and merges all
+// reached generation PCR0s into the allowlist.
+func (m *migrator) RefreshMigrationGraph(ctx context.Context) error {
+	snapshot := m.snapshot.Load()
+	if snapshot == nil || snapshot.genesisPCR0 == "" {
+		return fmt.Errorf("%w: migration graph not ready", errMigrationIntentStoreUnavailable)
+	}
+	reached, err := m.intent.walkGenerationGraph(ctx, snapshot.genesisPCR0)
+	if err != nil {
+		return err
+	}
+	if m.pcr0 != "" {
+		reached[m.pcr0] = true
+	}
+	m.allowedMu.Lock()
+	maps.Copy(reached, m.allowed)
+	m.allowed = reached
+	m.allowedMu.Unlock()
+	return nil
+}
+
 // MigrationGeneration returns the intent log written by pcr0, or by this
 // enclave when pcr0 is empty, with each record as stored and the state of each
-// handed-off key. Only the HTTP handler reads it, so it is cached.
+// handed-off key. Only allowlisted generations are served and cached.
 func (m *migrator) MigrationGeneration(
 	ctx context.Context, pcr0 string,
 ) (*MigrationGeneration, error) {
 	if pcr0 == "" {
 		pcr0 = m.pcr0
 	}
+	pcr0 = strings.ToLower(pcr0)
+	m.allowedMu.RLock()
+	ready := m.allowed != nil
+	allowed := m.allowed[pcr0]
+	m.allowedMu.RUnlock()
+	if !ready {
+		return nil, fmt.Errorf("%w: migration graph not ready", errMigrationIntentStoreUnavailable)
+	}
+	if !allowed {
+		return nil, errMigrationGenerationNotFound
+	}
 	return m.generations.get(ctx, pcr0,
 		func(ctx context.Context) (*MigrationGeneration, time.Duration, error) {
 			records, err := m.intent.listRecords(ctx, pcr0)
 			if err != nil {
 				return nil, 0, err
-			}
-			// The caller picks the PCR0, so only logs that exist are kept.
-			if len(records) == 0 {
-				return &MigrationGeneration{PCR0: pcr0, Records: records}, 0, nil
 			}
 			ttl := m.cfg.MigrationReadTTL
 			for i, record := range records {
@@ -962,4 +1000,22 @@ func (m *migrator) attestationPayload(schemas ...string) ([]byte, error) {
 		return nil, fmt.Errorf("serialize attestation payload: %w", err)
 	}
 	return payload, nil
+}
+
+// refreshMigrationGraph periodically refreshes the migration generation allowlist.
+func refreshMigrationGraph(ctx context.Context, m Migrator, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refreshCtx, cancel := context.WithTimeout(ctx, ttlCacheLoadTimeout)
+			if err := m.RefreshMigrationGraph(refreshCtx); err != nil && ctx.Err() == nil {
+				slog.Warn("refresh migration graph", "error", err)
+			}
+			cancel()
+		}
+	}
 }

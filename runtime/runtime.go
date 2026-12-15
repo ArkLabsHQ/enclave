@@ -198,6 +198,10 @@ func Run(ctx context.Context, cfg Config) (err error) {
 
 	migrator.SetSnapshot(result.snapshot)
 
+	if err := migrator.RefreshMigrationGraph(ctx); err != nil {
+		return fmt.Errorf("failed to walk migration graph: %w", err)
+	}
+
 	attData.SetResponseSigningKey(result.responseSigningKey)
 	slog.Info(
 		"response signing key",
@@ -210,6 +214,7 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		result.masterSeed,
 		result.tlsKey,
 	)
+	go refreshMigrationGraph(ctx, migrator, cfg.MigrationGraphRefreshInterval)
 
 	tlsCertCb, err := ConfigureTLS(
 		ctx,

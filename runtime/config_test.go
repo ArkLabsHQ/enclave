@@ -20,18 +20,19 @@ func newTestConfig(namespace, appName string, dev bool) *Config {
 		AppPort:         "7074",
 		LogShipInterval: 10 * time.Millisecond, LogRetentionDays: defaultLogRetentionDays,
 		ExportTraces: true, ExportMetrics: true,
-		OtelEndpointEnv:    "APP_OTEL_ENDPOINT",
-		OtelTokenEnv:       "APP_OTEL_TOKEN",
-		InstanceID:         "i-0e2ce2ce2ce2ce2ce",
-		KMSLocked:          true,
-		VerifyClockSource:  true,
-		SnapshotRetention:  prodRetention,
-		IntentRetention:    prodRetention,
-		IntentWriteTimeout: prodIntentWriteTimeout,
-		MigrationCooldown:  defaultMigrationCooldown,
-		MigrationReadTTL:   migrationReadTTL,
-		ClockSyncInterval:  prodClockSyncInterval,
-		ChildEnv:           make(map[string]string),
+		OtelEndpointEnv:               "APP_OTEL_ENDPOINT",
+		OtelTokenEnv:                  "APP_OTEL_TOKEN",
+		InstanceID:                    "i-0e2ce2ce2ce2ce2ce",
+		KMSLocked:                     true,
+		VerifyClockSource:             true,
+		SnapshotRetention:             prodRetention,
+		IntentRetention:               prodRetention,
+		IntentWriteTimeout:            prodIntentWriteTimeout,
+		MigrationCooldown:             defaultMigrationCooldown,
+		MigrationReadTTL:              migrationReadTTL,
+		MigrationGraphRefreshInterval: migrationGraphRefreshInterval,
+		ClockSyncInterval:             prodClockSyncInterval,
+		ChildEnv:                      make(map[string]string),
 	}
 	if dev {
 		c.KMSLocked = false
@@ -70,6 +71,8 @@ func setConfigTestEnv(t *testing.T, dev bool) {
 	t.Setenv(envPreviousPCR0, genesisPreviousPCR0)
 	t.Setenv(envDev, strconv.FormatBool(dev))
 	t.Setenv(envMigrationCooldown, "")
+	t.Setenv(envMigrationReadTTL, "")
+	t.Setenv(envMigrationGraphRefreshInterval, "")
 	t.Setenv(envVerifyClockSource, "")
 	t.Setenv(envInsecureVerifySkipped, "")
 	t.Setenv(envTraces, "")
@@ -449,31 +452,116 @@ func TestLoadConfigMigrationCooldown(t *testing.T) {
 }
 
 func TestTakeMigrationReadTTL(t *testing.T) {
-	for _, tc := range []struct {
-		name, value string
-		wantTTL     time.Duration
-		wantErr     string
-	}{
-		{name: "unset", wantTTL: time.Minute},
-		{name: "override", value: " 5m ", wantTTL: 5 * time.Minute},
-		{name: "the maximum", value: "10m", wantTTL: 10 * time.Minute},
-		{name: "above the maximum is capped", value: "10m1s", wantTTL: 10 * time.Minute},
-		{name: "below the minimum is raised", value: "1ns", wantTTL: time.Second},
-		{name: "zero", value: "0s", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
-		{name: "negative", value: "-1m", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
-		{
-			name: "unparseable", value: "nope",
-			wantErr: `invalid ENCLAVE_MIGRATION_READ_TTL "nope": time: invalid duration "nope"`,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(envMigrationReadTTL, tc.value)
+	t.Run("valid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, value string
+			wantTTL     time.Duration
+		}{
+			{name: "unset", wantTTL: time.Minute},
+			{name: "override", value: " 5m ", wantTTL: 5 * time.Minute},
+			{name: "the maximum", value: "10m", wantTTL: 10 * time.Minute},
+			{name: "above the maximum is capped", value: "10m1s", wantTTL: 10 * time.Minute},
+			{name: "below the minimum is raised", value: "1ns", wantTTL: time.Second},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(envMigrationReadTTL, tc.value)
 
-			ttl, err := takeMigrationReadTTL()
+				ttl, err := takeBoundedDuration(
+					envMigrationReadTTL, migrationReadTTL, minMigrationReadTTL, maxMigrationReadTTL,
+				)
 
-			require.Equal(t, []any{tc.wantTTL, tc.wantErr}, []any{ttl, errorText(err)})
-		})
-	}
+				require.NoError(t, err)
+				require.Equal(t, tc.wantTTL, ttl)
+			})
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, value, wantErr string
+		}{
+			{name: "zero", value: "0s", wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive"},
+			{
+				name:    "negative",
+				value:   "-1m",
+				wantErr: "ENCLAVE_MIGRATION_READ_TTL must be positive",
+			},
+			{
+				name:    "unparseable",
+				value:   "nope",
+				wantErr: `invalid ENCLAVE_MIGRATION_READ_TTL "nope": time: invalid duration "nope"`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(envMigrationReadTTL, tc.value)
+
+				ttl, err := takeBoundedDuration(
+					envMigrationReadTTL, migrationReadTTL, minMigrationReadTTL, maxMigrationReadTTL,
+				)
+
+				require.Zero(t, ttl)
+				require.EqualError(t, err, tc.wantErr)
+			})
+		}
+	})
+}
+
+func TestLoadConfigMigrationGraphRefreshInterval(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, value  string
+			wantInterval time.Duration
+		}{
+			{name: "unset", wantInterval: 5 * time.Minute},
+			{name: "override", value: " 2m ", wantInterval: 2 * time.Minute},
+			{name: "the minimum", value: "10s", wantInterval: 10 * time.Second},
+			{name: "the maximum", value: "10m", wantInterval: 10 * time.Minute},
+			{name: "below the minimum is raised", value: "1s", wantInterval: 10 * time.Second},
+			{name: "above the maximum is capped", value: "10m1s", wantInterval: 10 * time.Minute},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setConfigTestEnv(t, false)
+				t.Setenv(envMigrationGraphRefreshInterval, tc.value)
+
+				cfg, err := LoadConfig()
+
+				require.NoError(t, err)
+				require.Equal(t, tc.wantInterval, cfg.MigrationGraphRefreshInterval)
+			})
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, value, wantErr string
+		}{
+			{
+				name:    "zero",
+				value:   "0s",
+				wantErr: "ENCLAVE_MIGRATION_GRAPH_REFRESH_INTERVAL must be positive",
+			},
+			{
+				name:    "negative",
+				value:   "-1m",
+				wantErr: "ENCLAVE_MIGRATION_GRAPH_REFRESH_INTERVAL must be positive",
+			},
+			{
+				name:  "unparseable",
+				value: "nope",
+				wantErr: `invalid ENCLAVE_MIGRATION_GRAPH_REFRESH_INTERVAL "nope": ` +
+					`time: invalid duration "nope"`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setConfigTestEnv(t, false)
+				t.Setenv(envMigrationGraphRefreshInterval, tc.value)
+
+				_, err := LoadConfig()
+
+				require.EqualError(t, err, tc.wantErr)
+			})
+		}
+	})
 }
 
 func TestLoadConfigVerifyClockSource(t *testing.T) {
@@ -665,13 +753,14 @@ func TestApplySSMOverlay(t *testing.T) {
 	t.Run("updates mutable runtime config", func(t *testing.T) {
 		cfg := *testCfg
 		err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
-			path(envAppPort):          "9090",
-			path(envFQDN):             "app.example.com",
-			path(envUseACME):          "TRUE",
-			path(envACMEDirectory):    "https://acme.example.com/directory",
-			path(envACMEEmail):        "ops@example.com",
-			path(envACMECA):           "test-ca",
-			path(envMigrationReadTTL): "5m",
+			path(envAppPort):                       "9090",
+			path(envFQDN):                          "app.example.com",
+			path(envUseACME):                       "TRUE",
+			path(envACMEDirectory):                 "https://acme.example.com/directory",
+			path(envACMEEmail):                     "ops@example.com",
+			path(envACMECA):                        "test-ca",
+			path(envMigrationReadTTL):              "5m",
+			path(envMigrationGraphRefreshInterval): "2m",
 		}))
 		require.NoError(t, err)
 		require.Equal(t, "9090", cfg.AppPort)
@@ -682,6 +771,7 @@ func TestApplySSMOverlay(t *testing.T) {
 		require.Equal(t, "ops@example.com", cfg.ACMEEmail)
 		require.Equal(t, "test-ca", cfg.ACMECA)
 		require.Equal(t, 5*time.Minute, cfg.MigrationReadTTL)
+		require.Equal(t, 2*time.Minute, cfg.MigrationGraphRefreshInterval)
 	})
 
 	t.Run("rejects invalid application port", func(t *testing.T) {
@@ -750,6 +840,33 @@ func TestApplySSMOverlay(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Equal(t, maxMigrationReadTTL, cfg.MigrationReadTTL)
+	})
+
+	t.Run("bounds migration graph refresh interval", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			value   string
+			want    time.Duration
+			wantErr string
+		}{
+			{name: "below floor is raised", value: "1s", want: minMigrationGraphRefreshInterval},
+			{name: "above ceiling is capped", value: "1h", want: maxMigrationGraphRefreshInterval},
+			{name: "non-positive rejected", value: "0s", wantErr: "must be positive"},
+			{name: "invalid rejected", value: "nope", wantErr: "invalid duration"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := *testCfg
+				err := cfg.ApplySSMOverlay(ctx, ssmFor(map[string]string{
+					path(envMigrationGraphRefreshInterval): tc.value,
+				}))
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.want, cfg.MigrationGraphRefreshInterval)
+			})
+		}
 	})
 
 	t.Run("rejects colliding telemetry names", func(t *testing.T) {

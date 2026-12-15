@@ -8,10 +8,12 @@ import (
 	"errors"
 	"maps"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ArkLabsHQ/enclave/internal/migration"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/hf/nsm/request"
@@ -389,7 +391,8 @@ func TestHandOffToSuccessor(t *testing.T) {
 		err := fx.m.handOffToSuccessor(ctx, leaseHeld)
 
 		require.NoError(t, err)
-		require.Equal(t,
+		require.Equal(
+			t,
 			[]string{fx.m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse)},
 			fx.ssmf.calls,
 			"finalise reads only the abort parameter",
@@ -1177,7 +1180,8 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 			m.cfg.migrationResponseParam(oldPCR0Hex, migrationAbortResponse): {"", newPCR0},
 		}
 
-		require.ErrorIs(t,
+		require.ErrorIs(
+			t,
 			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
 		)
 		require.Zero(t, released(m), "a late abort must stop the handoff before it releases")
@@ -1206,7 +1210,8 @@ func TestPredecessorHandoffCommitsAndAborts(t *testing.T) {
 			},
 		}
 
-		require.ErrorIs(t,
+		require.ErrorIs(
+			t,
 			advanceMigrationForTest(t, ctx, m), errMigrationIntentAborted,
 		)
 		require.Zero(t, released(m), "a cached abort must not let the handoff release")
@@ -1616,6 +1621,241 @@ func TestCandidateChecksChallengeBeforeAnswering(t *testing.T) {
 			require.Empty(t, response)
 		})
 	}
+}
+
+func TestMigrationGraphWalkAllowlist(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("multi-hop lineage, aborted fork, pending excluded, forged ignored", func(t *testing.T) {
+		genesisBytes := bytes.Repeat([]byte{0x11}, 48)
+		gen1Bytes := bytes.Repeat([]byte{0x22}, 48)
+		abortedForkBytes := bytes.Repeat([]byte{0x33}, 48)
+		gen2Bytes := bytes.Repeat([]byte{0x44}, 48)
+		pendingBytes := bytes.Repeat([]byte{0x55}, 48)
+		forgedBytes := bytes.Repeat([]byte{0x66}, 48)
+
+		genesisHex := hex.EncodeToString(genesisBytes)
+		gen1Hex := hex.EncodeToString(gen1Bytes)
+		abortedForkHex := hex.EncodeToString(abortedForkBytes)
+		gen2Hex := hex.EncodeToString(gen2Bytes)
+		pendingHex := hex.EncodeToString(pendingBytes)
+		forgedHex := hex.EncodeToString(forgedBytes)
+
+		fx := newGenesisFixture(t, gen2Bytes)
+		now := time.Now().UTC()
+
+		// genesis -> gen1 (finalised).
+		seedHandoff(t, fx.s3f, fx.signer, genesisBytes,
+			testGenerationSnapshot(gen1Bytes, genesisBytes, "key-gen1"), now.Add(-10*time.Minute))
+
+		// gen1 -> abortedFork (finalised, then aborted).
+		seedHandoff(t, fx.s3f, fx.signer, gen1Bytes,
+			testGenerationSnapshot(abortedForkBytes, gen1Bytes, "key-aborted"),
+			now.Add(-8*time.Minute))
+		seedMigrationIntent(t, fx.s3f, fx.signer, gen1Bytes,
+			migrationIntentAborted, abortedForkHex, 3, now.Add(-7*time.Minute))
+
+		// gen1 -> gen2 (finalised after abort).
+		seedMigrationIntent(t, fx.s3f, fx.signer, gen1Bytes,
+			migrationIntentRequested, gen2Hex, 4, now.Add(-6*time.Minute))
+		seedMigrationFinalisedIntent(t, fx.s3f, fx.signer, map[uint][]byte{0: gen1Bytes},
+			gen2Hex, testGenerationSnapshot(gen2Bytes, gen1Bytes, "key-gen2"), 5,
+			now.Add(-5*time.Minute))
+
+		// Forged handoff from gen1 signed by an unrelated root must be ignored.
+		untrusted := newFakeNSM(t)
+		seedMigrationIntent(t, fx.s3f, untrusted, gen1Bytes,
+			migrationIntentRequested, forgedHex, 6, now.Add(-4*time.Minute))
+		seedMigrationFinalisedIntent(t, fx.s3f, untrusted, map[uint][]byte{0: gen1Bytes},
+			forgedHex, testGenerationSnapshot(forgedBytes, gen1Bytes, "key-forged"), 7,
+			now.Add(-3*time.Minute))
+
+		// gen2 -> pending (requested only, must stay excluded).
+		seedMigrationIntent(t, fx.s3f, fx.signer, gen2Bytes,
+			migrationIntentRequested, pendingHex, 1, now.Add(-2*time.Minute))
+
+		m, err := newMigrator(
+			testCfg, fx.nsm, fx.ssm, fx.s3f, stateOriginTestMigrationIntentBucket(),
+		)
+		require.NoError(t, err)
+		m.SetSnapshot(Snapshot{genesisPCR0: genesisHex})
+
+		require.NoError(t, m.RefreshMigrationGraph(ctx))
+		require.Equal(t, map[string]bool{
+			genesisHex:     true,
+			gen1Hex:        true,
+			abortedForkHex: true,
+			gen2Hex:        true,
+		}, m.allowed)
+		require.False(t, m.allowed[pendingHex])
+		require.False(t, m.allowed[forgedHex])
+	})
+
+	t.Run("cycle terminates", func(t *testing.T) {
+		genABytes := bytes.Repeat([]byte{0xaa}, 48)
+		genBBytes := bytes.Repeat([]byte{0xbb}, 48)
+		genAHex := hex.EncodeToString(genABytes)
+		genBHex := hex.EncodeToString(genBBytes)
+
+		fx := newGenesisFixture(t, genABytes)
+		now := time.Now().UTC()
+
+		seedHandoff(t, fx.s3f, fx.signer, genABytes,
+			testGenerationSnapshot(genBBytes, genABytes, "key-b"), now.Add(-2*time.Minute))
+		seedHandoff(t, fx.s3f, fx.signer, genBBytes,
+			testGenerationSnapshot(genABytes, genBBytes, "key-a"), now.Add(-time.Minute))
+
+		log, err := newMigrationIntentLog(
+			testCfg, fx.s3f, fx.nsm, stateOriginTestMigrationIntentBucket(),
+		)
+		require.NoError(t, err)
+
+		reached, err := log.walkGenerationGraph(ctx, strings.ToUpper(genAHex))
+		require.NoError(t, err)
+		require.Equal(t, map[string]bool{genAHex: true, genBHex: true}, reached)
+	})
+}
+
+func TestMigrationGenerationRejectsUnallowlistedWithoutS3(t *testing.T) {
+	ctx := context.Background()
+	fx := newGenesisFixture(t, bytes.Repeat([]byte{0xab}, 48))
+	s3c := &countingS3{S3API: fx.s3f}
+	m, err := newMigrator(
+		testCfg, fx.nsm, fx.ssm, s3c, stateOriginTestMigrationIntentBucket(),
+	)
+	require.NoError(t, err)
+	unknownPCR0 := strings.Repeat("ff", 48)
+
+	// Pre-walk returns 503-mapped unavailable error without touching S3 or cache.
+	_, err = m.MigrationGeneration(ctx, "")
+	require.ErrorIs(t, err, errMigrationIntentStoreUnavailable)
+	_, err = m.MigrationGeneration(ctx, unknownPCR0)
+	require.ErrorIs(t, err, errMigrationIntentStoreUnavailable)
+	require.Zero(t, s3c.reads.Load())
+	require.Empty(t, m.generations.entries)
+
+	// Post-walk rejects unknown PCR0 with 404-mapped error without touching S3 or cache.
+	m.SetSnapshot(Snapshot{genesisPCR0: fx.pcr0Hex})
+	require.NoError(t, m.RefreshMigrationGraph(ctx))
+	readsAfterWalk := s3c.reads.Load()
+
+	_, err = m.MigrationGeneration(ctx, unknownPCR0)
+	require.ErrorIs(t, err, errMigrationGenerationNotFound)
+	require.Equal(t, readsAfterWalk, s3c.reads.Load())
+	require.Empty(t, m.generations.entries)
+}
+
+func TestMigrationGenerationCachesZeroRecordGenerations(t *testing.T) {
+	ctx := context.Background()
+	genesisBytes := bytes.Repeat([]byte{0x11}, 48)
+	abortedForkBytes := bytes.Repeat([]byte{0x22}, 48)
+	leafBytes := bytes.Repeat([]byte{0x33}, 48)
+
+	genesisHex := hex.EncodeToString(genesisBytes)
+	abortedForkHex := hex.EncodeToString(abortedForkBytes)
+	leafHex := hex.EncodeToString(leafBytes)
+
+	fx := newGenesisFixture(t, leafBytes)
+	now := time.Now().UTC()
+	seedHandoff(t, fx.s3f, fx.signer, genesisBytes,
+		testGenerationSnapshot(abortedForkBytes, genesisBytes, "key-aborted"),
+		now.Add(-5*time.Minute))
+	seedMigrationIntent(t, fx.s3f, fx.signer, genesisBytes,
+		migrationIntentAborted, abortedForkHex, 3, now.Add(-4*time.Minute))
+	seedMigrationIntent(t, fx.s3f, fx.signer, genesisBytes,
+		migrationIntentRequested, leafHex, 4, now.Add(-3*time.Minute))
+	seedMigrationFinalisedIntent(t, fx.s3f, fx.signer, map[uint][]byte{0: genesisBytes},
+		leafHex, testGenerationSnapshot(leafBytes, genesisBytes, "key-leaf"), 5,
+		now.Add(-2*time.Minute))
+
+	s3c := &countingS3{S3API: fx.s3f}
+	m, err := newMigrator(
+		testCfg, fx.nsm, fx.ssm, s3c, stateOriginTestMigrationIntentBucket(),
+	)
+	require.NoError(t, err)
+	m.SetSnapshot(Snapshot{genesisPCR0: genesisHex})
+	require.NoError(t, m.RefreshMigrationGraph(ctx))
+
+	for name, target := range map[string]string{
+		"leaf generation":  leafHex,
+		"aborted dead-end": abortedForkHex,
+	} {
+		t.Run(name, func(t *testing.T) {
+			readsBefore := s3c.reads.Load()
+			gen, err := m.MigrationGeneration(ctx, target)
+			require.NoError(t, err)
+			require.Equal(t, &MigrationGeneration{PCR0: target, Records: []migration.Record{}}, gen)
+			readsAfterFirst := s3c.reads.Load()
+			require.Greater(t, readsAfterFirst, readsBefore)
+
+			m.generations.mu.Lock()
+			expires := m.generations.entries[target].expires
+			m.generations.mu.Unlock()
+			require.WithinDuration(
+				t,
+				time.Now().Add(m.cfg.MigrationReadTTL),
+				expires,
+				2*time.Second,
+			)
+
+			// Repeat read serves the cached empty log with zero S3 calls.
+			gen2, err := m.MigrationGeneration(ctx, target)
+			require.NoError(t, err)
+			require.Equal(t, gen, gen2)
+			require.Equal(t, readsAfterFirst, s3c.reads.Load())
+		})
+	}
+}
+
+func TestRefreshMigrationGraphLoop(t *testing.T) {
+	genesisBytes := bytes.Repeat([]byte{0x11}, 48)
+	forkBytes := bytes.Repeat([]byte{0x22}, 48)
+	genesisHex := hex.EncodeToString(genesisBytes)
+	forkHex := hex.EncodeToString(forkBytes)
+
+	fx := newGenesisFixture(t, genesisBytes)
+	s3c := &countingS3{S3API: fx.s3f}
+	m, err := newMigrator(
+		testCfg, fx.nsm, fx.ssm, s3c, stateOriginTestMigrationIntentBucket(),
+	)
+	require.NoError(t, err)
+	m.SetSnapshot(Snapshot{genesisPCR0: genesisHex})
+	require.NoError(t, m.RefreshMigrationGraph(context.Background()))
+
+	// Transient S3 failure keeps the existing allowlist intact.
+	s3c.setListErr(errors.New("transient s3 outage"))
+
+	loopCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		refreshMigrationGraph(loopCtx, m, 20*time.Millisecond)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	require.Eventually(t, func() bool {
+		return s3c.listErrors.Load() > 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	m.allowedMu.RLock()
+	stillHasGenesis := m.allowed[genesisHex]
+	m.allowedMu.RUnlock()
+	require.True(t, stillHasGenesis)
+	_, err = m.MigrationGeneration(context.Background(), forkHex)
+	require.ErrorIs(t, err, errMigrationGenerationNotFound)
+
+	// Once S3 recovers and a new fork is finalised, the next tick adds it.
+	seedHandoff(t, fx.s3f, fx.signer, genesisBytes,
+		testGenerationSnapshot(forkBytes, genesisBytes, "key-fork"), time.Now().UTC())
+	s3c.setListErr(nil)
+
+	require.Eventually(t, func() bool {
+		gen, err := m.MigrationGeneration(context.Background(), forkHex)
+		return err == nil && gen.PCR0 == forkHex && len(gen.Records) == 0
+	}, 2*time.Second, 10*time.Millisecond)
 }
 
 type startMigrationFixture struct {
@@ -2114,4 +2354,38 @@ func adoptedAfterCandidatePoll(t *testing.T, abort string) string {
 	adopted, err := issuer.verifyChallengeResponses(ctx, challenge, responses)
 	require.NoError(t, err)
 	return adopted
+}
+
+// countingS3 wraps S3API to count read calls and inject thread-safe list errors.
+type countingS3 struct {
+	S3API
+	reads      atomic.Int64
+	listErrors atomic.Int64
+	listErr    atomic.Pointer[error]
+}
+
+func (s *countingS3) ListObjectVersions(
+	ctx context.Context, in *s3.ListObjectVersionsInput, opts ...func(*s3.Options),
+) (*s3.ListObjectVersionsOutput, error) {
+	s.reads.Add(1)
+	if errPtr := s.listErr.Load(); errPtr != nil {
+		s.listErrors.Add(1)
+		return nil, *errPtr
+	}
+	return s.S3API.ListObjectVersions(ctx, in, opts...)
+}
+
+func (s *countingS3) GetObject(
+	ctx context.Context, in *s3.GetObjectInput, opts ...func(*s3.Options),
+) (*s3.GetObjectOutput, error) {
+	s.reads.Add(1)
+	return s.S3API.GetObject(ctx, in, opts...)
+}
+
+func (s *countingS3) setListErr(err error) {
+	if err == nil {
+		s.listErr.Store(nil)
+		return
+	}
+	s.listErr.Store(&err)
 }

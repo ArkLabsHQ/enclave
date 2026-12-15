@@ -410,6 +410,7 @@ is disabled; the boot fails without it.
 |---|---|---|
 | `ENCLAVE_MIGRATION_COOLDOWN` | `24h` | Overrides the wait between a candidate's attestation being adopted and the handoff committing: the abort window. Can be set in either production or dev mode; unset defaults to 24 hours in both. Must parse as a duration and must not be negative; an explicit `0s` disables the wait. EIF-baked, never read from the SSM overlay. |
 | `ENCLAVE_MIGRATION_READ_TTL` | `1m` | How long `/enclave/v1/migration` logs, KMS key states, and the migration status and candidate handoff that `/enclave/v1/info` and `/enclave/attestation` report are reused before they are read again; see [Key audit](#key-audit). The handoff itself always reads the intent log afresh. Must parse as a positive duration; one below `1s` is raised to `1s`, and one above `10m` capped to `10m`, with a warning. SSM-overridable within the same bounds, so served state may be up to `10m` old whatever the image sets. |
+| `ENCLAVE_MIGRATION_GRAPH_REFRESH_INTERVAL` | `5m` | How often the runtime re-walks finalised handoffs from `genesis.pcr0` to refresh the allowlist of generations `/enclave/v1/migration` serves. Must parse as a positive duration; one below `10s` is raised to `10s`, and one above `10m` capped to `10m`, with a warning. SSM-overridable within the same bounds. |
 | `ENCLAVE_LOG_SHIP_INTERVAL` | `10s` | Export cadence for the runtime's own logs, spans and metrics. The application's cadence is its own exporter's. |
 | `ENCLAVE_LOG_RETENTION_DAYS` | `30` | Retention applied to created log groups. |
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required | Child environment variable that receives the OTLP/HTTP base URL. Must be set in the image. SSM-overridable. |
@@ -689,6 +690,7 @@ passes the final application port to the child as described in
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required name of the child's OTLP endpoint variable. |
 | `ENCLAVE_OTEL_TOKEN_ENV` | Required name of the child's OTLP bearer-token variable. |
 | `ENCLAVE_MIGRATION_READ_TTL` | How long served intent logs and key states are reused; a positive duration, held between `1s` and `10m`. Anything else fails the boot. |
+| `ENCLAVE_MIGRATION_GRAPH_REFRESH_INTERVAL` | How often the migration generation allowlist is refreshed from S3; a positive duration, held between `10s` and `10m`. Anything else fails the boot. |
 
 `ENCLAVE_FQDN` and the four ACME settings start with their baked values, which
 the overlay may replace; `ENCLAVE_FQDN` defaults to `localhost` and ACME to off.
@@ -947,9 +949,11 @@ that a retired generation was retired.
 A state is read from KMS when asked for and reused for
 `ENCLAVE_MIGRATION_READ_TTL`, a minute by default; `checked_at` is when it was
 read. An `unknown` state is reused for only thirty seconds, so a throttled or
-failed read is retried soon. Intent logs are reused for the same TTL, and no
-longer than the key states they carry. The SSM overlay can raise the TTL to its
-`10m` cap, and a log carries no read time, so allow for one up to ten minutes old.
+failed read is retried soon. Every allowlisted generation's intent log —
+including empty logs for the running leaf or dead-end forks — is reused for
+the same TTL, and no longer than the key states it carries. The SSM overlay
+can raise the TTL to its `10m` cap, and a log carries no read time, so allow
+for one up to ten minutes old.
 
 `genesis` is found once per boot, before anything is decrypted or published:
 each snapshot's predecessor is followed through the published `snapshot/<pcr0>`
@@ -1371,6 +1375,17 @@ object the runtime stored in the Object-Locked intent bucket, carrying the
 source enclave's attestation of its fields, with the time S3 published it. The
 enclave serves every locked, well-formed version without checking its
 attestation; verifiers check each one.
+
+At boot, after establishing state, the runtime walks every finalised handoff
+from `genesis.pcr0` to build an allowlist of valid generation PCR0s (including
+this enclave's own PCR0 and any finalised forks later aborted), and refreshes
+it every `ENCLAVE_MIGRATION_GRAPH_REFRESH_INTERVAL` (5 minutes by default).
+Before the initial walk completes (such as while the enclave is still a
+candidate), `/enclave/v1/migration` answers `503` without reading S3; once
+initialized, any `pcr0` not in the allowlist (including pending targets not
+yet finalised) answers `404` without reading S3 or entering the cache. All
+allowlisted generations — including ones with no records — are cached for
+`ENCLAVE_MIGRATION_READ_TTL`.
 
 ```json
 {

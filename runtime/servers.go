@@ -334,6 +334,8 @@ func (s *servers) ReportBootFailure(err error) {
 // can surface. Migration itself has no HTTP surface; only reading its state does.
 func migrationHTTPStatus(err error) int {
 	switch {
+	case errors.Is(err, errMigrationGenerationNotFound):
+		return http.StatusNotFound
 	case errors.Is(err, errMigrationIntentStoreUnavailable):
 		return http.StatusServiceUnavailable
 	default:

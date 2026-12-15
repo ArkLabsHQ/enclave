@@ -518,6 +518,7 @@ put_env("ENCLAVE_USE_ACME", "true")
 put_env("ENCLAVE_ACME_DIRECTORY", f"https://{AWS_NODE_IP}:14000/dir")
 put_env("ENCLAVE_ACME_EMAIL", f"acme-test@{FQDN}")
 put_env("ENCLAVE_ACME_CA", aws.succeed("cat /etc/pebble/ca.crt"))
+put_env("ENCLAVE_MIGRATION_GRAPH_REFRESH_INTERVAL", "10s")
 
 kms_keys_before_handoff = kms_key_count()
 
@@ -852,6 +853,14 @@ assert f", key {migration_key} exists (checked " in verified, verified
 assert f"genesis {BLUE_PCR0}: key {genesis_key} exists (checked " in verified, verified
 assert "1 handed off, 0 pending, 0 ignored, 0 failed" in verified, verified
 
+unknown_pcr0 = "ff" * 48
+assert unknown_pcr0 not in (BLUE_PCR0, GREEN_PCR0, ORANGE_PCR0)
+unknown_code = green.succeed(
+    "curl -sk -o /dev/null -w '%{http_code}' --http1.1 "
+    f"'https://127.0.0.1/enclave/v1/migration?pcr0={unknown_pcr0}'"
+).strip()
+assert unknown_code == "404", unknown_code
+
 leaf_issuer = served_leaf(green, "-noout -issuer")
 assert "Pebble" in leaf_issuer, leaf_issuer
 leaf_san = served_leaf(green, "-noout -ext subjectAltName")
@@ -1045,6 +1054,20 @@ with subtest("blue hands off again, to orange, without a restart"):
     orange.shutdown()
     # The handoff to orange minted its migration key.
     kms_keys_before = kms_key_count()
+    # Green's periodic graph refresh discovers the blue -> orange fork and serves
+    # orange's empty log so verify-migration sees both handoffs.
+    green.wait_until_succeeds(
+        "curl -skf --http1.1 "
+        f"'https://127.0.0.1/enclave/v1/migration?pcr0={ORANGE_PCR0}' "
+        f"| jq -e --arg p '{ORANGE_PCR0}' '.pcr0 == $p and .records == []'",
+        timeout=60,
+    )
+    verified_fork = green.succeed(
+        f"enclave verify-migration --base-url https://127.0.0.1 {verify_migration}"
+    )
+    assert f"{BLUE_PCR0}: handed off to {GREEN_PCR0}," in verified_fork, verified_fork
+    assert f"{BLUE_PCR0}: handed off to {ORANGE_PCR0}," in verified_fork, verified_fork
+    assert "2 handed off, 0 pending, 0 ignored, 0 failed" in verified_fork, verified_fork
 
 # Blue reboots onto its own untouched key long after handing off to green. This
 # is what makes rollback machinery unnecessary: a failed successor is survived by

@@ -11,7 +11,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -132,7 +131,7 @@ func (c *certStore) get(ctx context.Context, key string) ([]byte, string, error)
 	}
 	defer func() { _ = out.Body.Close() }()
 
-	sealed, err := io.ReadAll(out.Body)
+	sealed, err := readBoundedBody(out.Body)
 	if err != nil {
 		return nil, "", fmt.Errorf("read %q: %w", key, err)
 	}

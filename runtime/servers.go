@@ -244,15 +244,15 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 
 		migrationStatus, err := migrator.MigrationStatus(r.Context())
 		if err != nil {
-			http.Error(w, fmt.Sprintf("failed to get migration status: %v", err),
-				migrationHTTPStatus(err))
+			slog.Warn("could not read migration status", "error", err)
+			http.Error(w, "could not read migration status", migrationHTTPStatus(err))
 			return
 		}
 
 		prevInfo, err := migrator.PreviousPCR0Info(r.Context())
 		if err != nil {
-			http.Error(w, fmt.Sprintf("failed to get previous PCR0 info: %v", err),
-				http.StatusInternalServerError)
+			slog.Warn("could not read previous PCR0", "error", err)
+			http.Error(w, "could not read previous PCR0", http.StatusInternalServerError)
 			return
 		}
 		status := s.rt.Status()
@@ -313,6 +313,9 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 }
 
 // ReportBootFailure exposes startup errors before telemetry is available.
+// ReportBootFailure serves err verbatim: these failures happen before telemetry
+// starts, so a production enclave has no other channel. Sanitising it would
+// leave a misconfigured deployment with no readable reason anywhere.
 func (s *servers) ReportBootFailure(err error) {
 	s.rm.HandleFunc("GET /enclave/v1/info", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -387,6 +387,35 @@ func TestMigrationIntentIgnoresVersionsWithoutComplianceRetention(t *testing.T) 
 	}
 }
 
+// A host can deny s3:GetObjectRetention for one key without hiding the object,
+// so an abort's lock becomes unreadable while the records around it stay intact.
+// Skipping it would leave the target it cancelled in force, with its original
+// cooldown already elapsed, so an unreadable lock has to stop the read instead.
+func TestMigrationIntentRefusesAnAbortWhoseLockIsUnreadable(t *testing.T) {
+	cancelled, next := strings.Repeat("cd", 48), strings.Repeat("ce", 48)
+	published := time.Now().Add(-time.Hour)
+	fx := newMigrationIntentFixture(t)
+	seed := func(sequence uint64, action, target string) {
+		fx.s3.putRawObjectLockedAt(
+			migrationIntentObjectKey(fx.source, sequence),
+			fx.object(t, sequence, action, target, migrationIntentTestBucket, fx.pcr0),
+			published, s3types.ObjectLockModeCompliance, published.Add(prodRetention),
+		)
+	}
+	seed(1, migrationIntentRequested, cancelled)
+	seed(2, migrationIntentAborted, cancelled)
+	seed(3, migrationIntentRequested, next)
+	// Every record is locked; only the abort's retention may not be read.
+	fx.s3.retentionDeniedKeys = map[string]bool{
+		migrationIntentObjectKey(fx.source, 2): true,
+	}
+
+	head, err := fx.log.Head(context.Background(), fx.source)
+
+	require.ErrorIs(t, err, errMigrationIntentStoreUnavailable)
+	require.Nil(t, head, "the cancelled target must not come back into force")
+}
+
 func TestMigrationIntentListRecordsServesLockedRecordsUnverified(t *testing.T) {
 	ctx := context.Background()
 	target := strings.Repeat("cd", 48)
@@ -1167,13 +1196,23 @@ func TestMigrationIntentRetentionBoundary(t *testing.T) {
 				{"longer", aws.Time(published.Add(retention + time.Second)), true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					out := &s3.GetObjectOutput{
-						ObjectLockMode:            s3types.ObjectLockModeCompliance,
-						ObjectLockRetainUntilDate: tc.deadline,
+					lock := s3types.ObjectLockRetention{
+						Mode:            s3types.ObjectLockRetentionModeCompliance,
+						RetainUntilDate: tc.deadline,
 					}
-					require.Equal(t, tc.want,
-						compliesWithObjectLock("migration intent", "key", "version", published, out,
-							retention, log.writeTimeout()))
+					require.Equal(
+						t,
+						tc.want,
+						compliesWithObjectLock(
+							"migration intent",
+							"key",
+							"version",
+							published,
+							lock,
+							retention,
+							log.writeTimeout(),
+						),
+					)
 				})
 			}
 		})

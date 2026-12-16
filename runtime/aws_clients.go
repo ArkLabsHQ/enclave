@@ -85,6 +85,11 @@ type S3API interface {
 		params *s3.GetObjectInput,
 		optFns ...func(*s3.Options),
 	) (*s3.GetObjectOutput, error)
+	GetObjectRetention(
+		ctx context.Context,
+		params *s3.GetObjectRetentionInput,
+		optFns ...func(*s3.Options),
+	) (*s3.GetObjectRetentionOutput, error)
 	HeadObject(
 		ctx context.Context,
 		params *s3.HeadObjectInput,

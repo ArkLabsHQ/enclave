@@ -769,7 +769,6 @@ func TestCertManagerTickLogsNearExpiryWhenRenewalFails(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(before) })
 
 	err := m.tick(ctx)
-	require.Error(t, err)
 	require.ErrorContains(t, err, "renewal failed")
 	require.Contains(t, buf.String(), "level=ERROR")
 	require.Contains(t, buf.String(), "shared certificate is close to expiry and not renewing")

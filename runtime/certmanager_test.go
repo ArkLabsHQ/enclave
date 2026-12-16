@@ -650,6 +650,16 @@ func TestCertStoreMissingObject(t *testing.T) {
 	require.Nil(t, bundle)
 }
 
+func TestCertStoreRefusesAnOversizedObject(t *testing.T) {
+	setCertTestEnv(t)
+	s3f := newFakeS3()
+	store := newCertTestStore(s3f)
+	s3f.putRawObject(store.certObjectKey(), make([]byte, maxUntrustedBodyBytes+1))
+
+	_, err := store.LoadCert(context.Background())
+	require.ErrorContains(t, err, "body exceeds")
+}
+
 func TestCertManagerIssueFailurePropagates(t *testing.T) {
 	setCertTestEnv(t)
 	s3f := newFakeS3()

@@ -231,7 +231,7 @@ func TestMigrationIntentAppendConfirmsItsVersionDespiteConcurrentConflict(t *tes
 		require.NotEqual(t, written.VersionID, head.VersionID,
 			"append returns its own version even when Head selects the other abort")
 		m := &migrator{cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source}
-		status, err := m.MigrationStatus(ctx)
+		status, err := m.scanMigrationStatus(ctx)
 		require.NoError(t, err)
 		require.Equal(t, migrationStateAborted, status.State)
 		require.ErrorIs(t, m.handOffToSuccessor(ctx, leaseHeld), errMigrationIntentAborted)

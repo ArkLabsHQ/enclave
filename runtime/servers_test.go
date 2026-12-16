@@ -1,16 +1,19 @@
 package runtime
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +22,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,6 +33,7 @@ import (
 
 	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/ArkLabsHQ/enclave/internal/signing"
+	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/hf/nsm/request"
 	"github.com/hf/nsm/response"
 	"github.com/stretchr/testify/require"
@@ -35,6 +41,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 type migrationControlMigrator struct {
@@ -54,6 +62,10 @@ func (m *migrationControlMigrator) RunPredecessorHandoff(
 func (m *migrationControlMigrator) AwaitCandidateHandoff(context.Context) error { return nil }
 
 func (m *migrationControlMigrator) SetSnapshot(Snapshot) {}
+
+func (m *migrationControlMigrator) GenesisInfo(context.Context) *GenesisInfo { return nil }
+
+func (m *migrationControlMigrator) CurrentPCR0() string { return "" }
 
 func (m *migrationControlMigrator) PreviousPCR0Info(context.Context) (*PreviousPCR0Info, error) {
 	return m.previous, m.previousErr
@@ -107,6 +119,144 @@ func TestServersStartReturnsBindErrors(t *testing.T) {
 		}
 		err := s.Start(context.Background(), Config{ExtPort: uint16(port)})
 		require.ErrorContains(t, err, "public listener")
+	})
+}
+
+func TestPublicServerConnectionLimits(t *testing.T) {
+	const timeout = 250 * time.Millisecond
+	logger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { slog.SetDefault(logger) })
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "first\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-time.After(2 * timeout):
+			_, _ = io.WriteString(w, "second\n")
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(app.Close)
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	key := newTestTLSKey(t)
+	certPEM := issueTestCertWithKey(t, "localhost", time.Now().Add(time.Hour), key)
+	certDER, _ := pem.Decode(certPEM)
+	require.NotNil(t, certDER)
+	rt.SetTLSCertCallback(func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return &tls.Certificate{Certificate: [][]byte{certDER.Bytes}, PrivateKey: key}, nil
+	})
+	rt.NotifyReady()
+	s := SetupHttpServers(rt, Config{AppWebSrv: appURL}, &nsmW{},
+		NewTelemetry(testCfg, nil), &AttestationData{}, "token").(*servers)
+	require.Equal(t, publicReadHeaderTimeout, s.ext.ReadHeaderTimeout)
+	require.Equal(t, publicIdleTimeout, s.ext.IdleTimeout)
+	require.Equal(t, maxPublicHTTP2Streams, s.ext.HTTP2.MaxConcurrentStreams)
+	require.Zero(t, s.ext.ReadTimeout)
+	require.Zero(t, s.ext.WriteTimeout)
+	s.ext.ReadHeaderTimeout = timeout
+	s.em.HandleFunc("/hold", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+
+	port, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := port.Addr().String()
+	cfg := Config{ExtPort: uint16(port.Addr().(*net.TCPAddr).Port)}
+	require.NoError(t, port.Close())
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() {
+		cancel()
+		_ = s.ext.Close()
+		_ = s.int.Close()
+	})
+	require.NoError(t, s.Start(ctx, cfg))
+
+	clientTLS := &tls.Config{
+		InsecureSkipVerify: true, // The server uses a test certificate.
+		NextProtos:         []string{"http/1.1"},
+	}
+	dial := func(t *testing.T, useTLS bool) net.Conn {
+		t.Helper()
+		d := &net.Dialer{Timeout: 2 * time.Second}
+		var conn net.Conn
+		var err error
+		if useTLS {
+			conn, err = tls.DialWithDialer(d, "tcp", addr, clientTLS)
+		} else {
+			conn, err = d.Dial("tcp", addr)
+		}
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+		return conn
+	}
+	get := func(t *testing.T, conn net.Conn, path string) *http.Response {
+		t.Helper()
+		_, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", path)
+		require.NoError(t, err)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return resp
+	}
+
+	t.Run("http2_advertises_stream_limit", func(t *testing.T) {
+		conn, err := tls.Dial("tcp", addr, &tls.Config{
+			InsecureSkipVerify: true, // The server uses a test certificate.
+			NextProtos:         []string{"h2"},
+		})
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+		_, err = io.WriteString(conn, http2.ClientPreface)
+		require.NoError(t, err)
+		frames := http2.NewFramer(conn, conn)
+		require.NoError(t, frames.WriteSettings())
+		frame, err := frames.ReadFrame()
+		require.NoError(t, err)
+		settings, ok := frame.(*http2.SettingsFrame)
+		require.True(t, ok, "the first HTTP/2 server frame must contain its settings")
+		streams, ok := settings.Value(http2.SettingMaxConcurrentStreams)
+		require.True(t, ok)
+		require.EqualValues(t, maxPublicHTTP2Streams, streams)
+	})
+
+	t.Run("proxy_stream_survives_header_timeout", func(t *testing.T) {
+		resp := get(t, dial(t, true), "/stream")
+		defer func() { _ = resp.Body.Close() }()
+		reader := bufio.NewReader(resp.Body)
+		for _, want := range []string{"first\n", "second\n"} {
+			got, err := reader.ReadString('\n')
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+	})
+
+	t.Run("connection_cap_releases_a_slot", func(t *testing.T) {
+		var first net.Conn
+		for i := range maxPublicConnections {
+			conn := dial(t, true)
+			// An active response holds a slot without a header or idle timeout.
+			_ = get(t, conn, "/hold")
+			if i == 0 {
+				first = conn
+			}
+		}
+		overflow := tls.Client(dial(t, false), clientTLS)
+		handshake := make(chan error, 1)
+		go func() { handshake <- overflow.HandshakeContext(t.Context()) }()
+		select {
+		case err := <-handshake:
+			t.Fatalf("connection beyond the cap reached TLS; handshake error: %v", err)
+		case <-time.After(timeout):
+		}
+		require.NoError(t, first.Close())
+		require.NoError(t, <-handshake, "closing a connection must release its slot")
 	})
 }
 
@@ -308,28 +458,27 @@ func TestAttestationHandler(t *testing.T) {
 }
 
 func TestConfigureEnclaveInfoHandler(t *testing.T) {
-	ctx := context.Background()
 	ssm := NewSSM(&fakeSSM{})
 	rt := NewRuntimeState()
 	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: rt}
 	nsm := &nsmW{nsm: newFakeNSM(t).withPCRs(map[uint][]byte{
 		0: bytes.Repeat([]byte{0xab}, 48),
 	})}
-	migrator, err := NewMigrator(testCfg, nsm, ssm, newFakeS3(), migrationIntentTestBucket)
+	migrator, err := NewMigrator(
+		testCfg, nsm, ssm, newFakeS3(), newFakeKMS(), migrationIntentTestBucket,
+	)
 	require.NoError(t, err)
 	migrator.SetSnapshot(Snapshot{
 		predecessorPCR0: "previous", transitionReceipt: "attestation",
 	})
 
-	ancestry := &stubAncestry{snap: &AncestryInfo{
-		Generations: []AncestorGeneration{{
-			PCR0:  strings.Repeat("cd", 48),
-			KeyID: "key-1",
-			State: keyStateDeleted,
-		}},
-		Complete:  true,
-		CheckedAt: &ancestryTestCheckedAt,
-	}}
+	wantGenesis := &GenesisInfo{
+		PCR0: strings.Repeat("cd", 48),
+		Key: migration.KMSKeyStatus{
+			ID: "genesis-key", State: keyStateDeleted,
+			CheckedAt: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC),
+		},
+	}
 
 	require.NoError(t, s.ConfigureEnclaveInfoHandler(migrator))
 
@@ -340,11 +489,12 @@ func TestConfigureEnclaveInfoHandler(t *testing.T) {
 		require.Equal(t, http.StatusOK, rr.Code)
 		return rr.Body.Bytes()
 	}
-	want := func(t *testing.T, status string, ancestryInfo *AncestryInfo) string {
+	want := func(t *testing.T, status string, genesis *GenesisInfo) string {
 		t.Helper()
 		body, err := json.Marshal(RuntimeInfo{
 			Version:                  Version,
 			Status:                   status,
+			CurrentPCR0:              strings.Repeat("ab", 48),
 			PreviousPCR0:             "previous",
 			PreviousPCR0Attestation:  "attestation",
 			MigrationCooldownSeconds: int(testCfg.MigrationCooldown.Seconds()),
@@ -354,27 +504,64 @@ func TestConfigureEnclaveInfoHandler(t *testing.T) {
 			},
 			UpstreamApp:  rt.UpstreamAppInfo(),
 			KMSKeyLocked: testCfg.KMSLocked,
-			Ancestry:     ancestryInfo,
+			Genesis:      genesis,
 		})
 		require.NoError(t, err)
 		return string(body)
 	}
 
-	// Candidates have no lineage to audit.
+	// Genesis is unknown until boot has found it.
 	require.JSONEq(t, want(t, runtimeStatusCandidate, nil), string(serve(t)))
 
 	rt.NotifyStarting()
-	s.SetAncestry(ctx, ancestry)
-	require.True(t, ancestry.started, "setting the audit must start its refresh lifecycle")
-	require.JSONEq(t, want(t, runtimeStatusStarting, ancestry.snap), string(serve(t)))
+	migrator.SetSnapshot(Snapshot{
+		predecessorPCR0: "previous", transitionReceipt: "attestation",
+		genesisPCR0: wantGenesis.PCR0, genesisKMSKeyID: wantGenesis.Key.ID,
+	})
+	genesisInfoOf(migrator).store(wantGenesis.PCR0, wantGenesis, migrationReadTTL)
+	require.JSONEq(t, want(t, runtimeStatusStarting, wantGenesis), string(serve(t)))
 
 	rt.NotifyReady()
 	body := serve(t)
-	require.JSONEq(t, want(t, runtimeStatusReady, ancestry.snap), string(body))
+	require.JSONEq(t, want(t, runtimeStatusReady, wantGenesis), string(body))
 
 	var got map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(body, &got))
 	require.NotContains(t, got, "attestation_pubkey")
+}
+
+// The endpoint is unauthenticated, so it must not scan the intent log per request.
+func TestConfigureEnclaveInfoHandlerReusesTheScannedStatus(t *testing.T) {
+	ctx := context.Background()
+	fx := newMigrationIntentFixture(t)
+	m := &migrator{
+		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
+		migrationStatus: newTTLCache[*MigrationStatus](1),
+		candidateInfo:   newTTLCache[*CandidateInfo](1),
+	}
+	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: NewRuntimeState()}
+	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))
+	serve := func(t *testing.T) *MigrationStatus {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
+		require.Equal(t, http.StatusOK, rr.Code)
+		var got RuntimeInfo
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+		return got.Migration
+	}
+	quiet := &MigrationStatus{State: migrationStateNone, SourcePCR0: fx.source}
+
+	require.Equal(t, quiet, serve(t))
+
+	_, err := fx.log.Request(ctx, fx.source, strings.Repeat("cd", 48))
+	require.NoError(t, err)
+
+	require.Equal(t, quiet, serve(t), "a request recorded within the TTL is not served yet")
+	live, err := m.scanMigrationStatus(ctx)
+	require.NoError(t, err)
+	require.Equal(t, migrationStateCoolingDown, live.State,
+		"the state machine must still read the log uncached")
 }
 
 func TestConfigureEnclaveInfoHandlerReportsInboundHandoff(t *testing.T) {
@@ -419,81 +606,26 @@ func TestConfigureEnclaveInfoHandlerReportsInboundHandoff(t *testing.T) {
 	require.Nil(t, got.Candidate, "only a candidate reports an inbound handoff")
 }
 
-var ancestryTestCheckedAt = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
-
-type stubAncestry struct {
-	snap    *AncestryInfo
-	started bool
-}
-
-func (s *stubAncestry) Start(context.Context) { s.started = true }
-
-func (s *stubAncestry) Snapshot() *AncestryInfo { return s.snap }
-
-// A caller that wires no audit must get no audit block, rather than an empty one
-// that reads as "every ancestor key is accounted for".
-func TestConfigureEnclaveInfoHandlerOmitsAncestryWhenUnset(t *testing.T) {
-	s, migrator := enclaveInfoTestServer(t)
-	require.NoError(t, s.ConfigureEnclaveInfoHandler(migrator))
-
-	rr := httptest.NewRecorder()
-	s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
-
-	require.Equal(t, http.StatusOK, rr.Code)
-	require.NotContains(t, rr.Body.String(), "ancestry")
-}
-
-// A blind audit must still serve.
-func TestConfigureEnclaveInfoHandlerServesUnknownAncestry(t *testing.T) {
-	s, migrator := enclaveInfoTestServer(t)
-	ancestry := &stubAncestry{snap: &AncestryInfo{
-		Generations: []AncestorGeneration{{
-			PCR0:  strings.Repeat("cd", 48),
-			KeyID: "key-1",
-			State: keyStateUnknown,
-		}},
-		CheckedAt: &ancestryTestCheckedAt,
-	}}
-	require.NoError(t, s.ConfigureEnclaveInfoHandler(migrator))
-	s.SetAncestry(context.Background(), ancestry)
-
-	rr := httptest.NewRecorder()
-	s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
-
-	require.Equal(t, http.StatusOK, rr.Code)
-	require.Contains(t, rr.Body.String(), `"state":"unknown"`)
-	require.NotContains(t, rr.Body.String(), keyStateDeleted)
-}
-
-// A KMS that answers nothing must cost the endpoint nothing.
-func TestConfigureEnclaveInfoHandlerSurvivesABlindAudit(t *testing.T) {
-	s, migrator := enclaveInfoTestServer(t)
+// A KMS that answers nothing must cost the endpoint nothing, and is asked again soon.
+func TestConfigureEnclaveInfoHandlerServesUnknownGenesisKey(t *testing.T) {
 	kms := newFakeKMS()
 	kms.describeErr = errors.New("kms unreachable")
-	p0, p1, p2 := ancestryPCR0(1), ancestryPCR0(2), ancestryPCR0(3)
-	fx := newAncestryFixture(
-		t, testSnapshot(p2, "key-2", p1, "key-1"), &kmsW{cfg: testCfg, kms: kms},
-	)
-	fx.publish(t, testSnapshot(p1, "key-1", p0, "key-0"))
-	fx.publish(t, testSnapshot(p0, "key-0", "", ""))
-	ancestry := fx.a
-	ancestry.refresh(context.Background())
+	s, m := enclaveInfoTestServer(t, kms)
+	m.SetSnapshot(Snapshot{genesisPCR0: strings.Repeat("cd", 48), genesisKMSKeyID: "genesis-key"})
+	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))
 
-	require.NoError(t, s.ConfigureEnclaveInfoHandler(migrator))
-	s.SetAncestry(context.Background(), ancestry)
 	rr := httptest.NewRecorder()
 	s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	var got RuntimeInfo
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
-	require.Len(t, got.Ancestry.Generations, 2)
-	for _, gen := range got.Ancestry.Generations {
-		require.Equal(t, keyStateUnknown, gen.State)
-	}
+	require.Equal(t, keyStateUnknown, got.Genesis.Key.State)
+	expires := genesisInfoOf(m).entries[strings.Repeat("cd", 48)].expires
+	require.WithinDuration(t, time.Now().Add(unknownKeyStateTTL), expires, time.Second)
 }
 
-func enclaveInfoTestServer(t *testing.T) (*servers, Migrator) {
+func enclaveInfoTestServer(t *testing.T, kms KMSAPI) (*servers, Migrator) {
 	t.Helper()
 
 	s := &servers{
@@ -505,7 +637,7 @@ func enclaveInfoTestServer(t *testing.T) (*servers, Migrator) {
 		0: bytes.Repeat([]byte{0xab}, 48),
 	})}
 	migrator, err := NewMigrator(
-		testCfg, nsm, NewSSM(&fakeSSM{}), newFakeS3(), migrationIntentTestBucket,
+		testCfg, nsm, NewSSM(&fakeSSM{}), newFakeS3(), kms, migrationIntentTestBucket,
 	)
 	require.NoError(t, err)
 	return s, migrator
@@ -521,7 +653,8 @@ func TestConfigureEnclaveInfoHandlerFailsClosedOnStatusError(t *testing.T) {
 	s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/enclave/v1/info", nil))
 
 	require.Equal(t, http.StatusServiceUnavailable, rr.Code)
-	require.Contains(t, rr.Body.String(), statusErr.Error())
+	require.Equal(t, "could not read migration status\n", rr.Body.String(),
+		"the status code is public; the store's error names the deployment")
 }
 
 func assertCORSHeaders(t *testing.T, h http.Header) {
@@ -749,6 +882,47 @@ func TestProxiedRequestKeepsTheQueryAsSent(t *testing.T) {
 	s.em.ServeHTTP(rr, r)
 
 	require.Equal(t, []any{http.StatusOK, "q=a;b&limit=10"}, []any{rr.Code, query})
+}
+
+// An upgrade needs the client's socket, so the response wrappers the public
+// handler adds must not hide http.Hijacker from the proxy.
+func TestProxiedUpgradeReachesTheClientSocket(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	}))
+	defer app.Close()
+
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	s := SetupHttpServers(
+		rt, Config{AppWebSrv: appURL}, &nsmW{}, NewTelemetry(testCfg, nil), &AttestationData{}, "token",
+	).(*servers)
+	rt.NotifyStarting()
+	rt.NotifyReady()
+
+	// The real public handler, so every wrapper it installs is in the way.
+	public := httptest.NewServer(s.ext.Handler)
+	defer public.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(public.URL, "http://"))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err = conn.Write([]byte("GET /ws HTTP/1.1\r\nHost: enclave.test\r\n" +
+		"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	require.NoError(t, err)
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err)
+
+	require.Equal(t, "HTTP/1.1 101 Switching Protocols\r\n", status)
 }
 
 type recordedSpans struct {
@@ -1238,7 +1412,7 @@ func TestSignedRequestSizeLimit(t *testing.T) {
 			h := signResponses(attData, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				called = true
 			}))
-			body := strings.NewReader(strings.Repeat("x", maxSignedBytes+1))
+			body := strings.NewReader(strings.Repeat("x", maxSignedRequestBytes+1))
 			req := httptest.NewRequest(http.MethodPost, "/orders", body)
 			if unknownLength {
 				req.ContentLength = -1
@@ -1260,18 +1434,18 @@ func TestSignedResponseSizeLimit(t *testing.T) {
 		h := signResponses(attData, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(r.Body)
 			require.NoError(t, err)
-			require.Len(t, body, maxSignedBytes)
-			n, err := w.Write(make([]byte, maxSignedBytes))
+			require.Len(t, body, maxSignedRequestBytes)
+			n, err := w.Write(make([]byte, maxSignedResponseBytes))
 			require.NoError(t, err)
-			require.Equal(t, maxSignedBytes, n)
+			require.Equal(t, maxSignedResponseBytes, n)
 		}))
 		req := httptest.NewRequest(http.MethodPost, "/orders",
-			bytes.NewReader(make([]byte, maxSignedBytes)))
+			bytes.NewReader(make([]byte, maxSignedRequestBytes)))
 		req.Header.Set(signNonceHeader, strings.Repeat("ab", nonceNumDigits/2))
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
 		require.Equal(t, http.StatusOK, rr.Code)
-		require.Equal(t, maxSignedBytes, rr.Body.Len())
+		require.Equal(t, maxSignedResponseBytes, rr.Body.Len())
 		require.NotEmpty(t, rr.Header().Get(signatureHeader))
 	})
 
@@ -1281,7 +1455,7 @@ func TestSignedResponseSizeLimit(t *testing.T) {
 		var overflowErr, laterErr error
 		h := signResponses(attData, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte("prefix"))
-			_, overflowErr = w.Write(make([]byte, maxSignedBytes))
+			_, overflowErr = w.Write(make([]byte, maxSignedResponseBytes))
 			// This fits if overflow merely rejects the previous Write and forgets it.
 			_, laterErr = w.Write([]byte("tail"))
 		}))
@@ -1298,7 +1472,7 @@ func TestSignedResponseSizeLimit(t *testing.T) {
 
 	t.Run("an oversized proxied response drops the connection", func(t *testing.T) {
 		app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.Copy(w, strings.NewReader(strings.Repeat("x", maxSignedBytes+1)))
+			_, _ = io.Copy(w, strings.NewReader(strings.Repeat("x", maxSignedResponseBytes+1)))
 		}))
 		t.Cleanup(app.Close)
 		appURL, err := url.Parse(app.URL)
@@ -1400,7 +1574,12 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	ancestorPublished := time.Now().Add(-time.Hour).UTC()
 	fx.s3.putRawObjectAt(migrationIntentObjectKey(ancestor, 1), ancestorRecord, ancestorPublished)
 
-	m := &migrator{cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket}
+	kms := newFakeKMS()
+	m := &migrator{
+		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
+		kmsAPI:      kms,
+		generations: newTTLCache[*MigrationGeneration](migrationReadCacheEntries),
+	}
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, ed25519.SeedSize))
 	attData := &AttestationData{}
 	attData.SetResponseSigningKey(key)
@@ -1471,6 +1650,67 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 				{PublishedAt: ancestorPublished, Object: ancestorRecord},
 			},
 		}, got)
+	})
+
+	// A handoff names the key its snapshot hands off, with that key's latest
+	// state; the log is reused for migrationReadTTL.
+	t.Run("a handoff carries its key's state, cached", func(t *testing.T) {
+		targetPCR0 := strings.Repeat("56", 48)
+		targetKMSKeyID := "successor-key"
+		finalisationRecord := fx.finalised(t, 2,
+			fx.handoff(t, strings.Repeat("78", 48), targetKMSKeyID))
+		handoffPublished := time.Now().Add(-time.Minute).UTC()
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
+			finalisationRecord, handoffPublished)
+		kms.keyStates = map[string]*kmstypes.KeyMetadata{
+			targetKMSKeyID: {KeyState: kmstypes.KeyStatePendingDeletion},
+		}
+		serve := func(t *testing.T) MigrationGeneration {
+			t.Helper()
+			rr := httptest.NewRecorder()
+			s.rm.ServeHTTP(rr, httptest.NewRequest(http.MethodGet,
+				"/enclave/v1/migration?pcr0="+targetPCR0, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var got MigrationGeneration
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+			return got
+		}
+		got := serve(t)
+		require.Len(t, got.Records, 1)
+		// checked_at is when the log was read.
+		checkedAt := got.Records[0].Key.CheckedAt
+		require.WithinDuration(t, time.Now(), checkedAt, time.Minute)
+		want := MigrationGeneration{
+			PCR0: targetPCR0,
+			Records: []migration.Record{{
+				PublishedAt: handoffPublished, Object: finalisationRecord,
+				Key: &migration.KMSKeyStatus{
+					ID: targetKMSKeyID, State: keyStatePendingDeletion, CheckedAt: checkedAt,
+				},
+			}},
+		}
+
+		require.Equal(t, want, got)
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 3),
+			fx.object(t, 3, migrationIntentRequested, fx.source, fx.log.bucket,
+				mustDecodeHex(t, targetPCR0)), time.Now())
+		require.Equal(t, want, serve(t), "a record written within the TTL is not served yet")
+	})
+
+	// An unknown key state is usually a failed read, not an answer.
+	t.Run("a log with an unknown key state is reused briefly", func(t *testing.T) {
+		targetPCR0 := strings.Repeat("9a", 48)
+		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
+			fx.finalised(t, 2, fx.handoff(t, strings.Repeat("bc", 48), "unreadable-key")),
+			time.Now().UTC())
+		kms.describeErr = errors.New("kms unreachable")
+		t.Cleanup(func() { kms.describeErr = nil })
+
+		_, err := m.MigrationGeneration(ctx, targetPCR0)
+		require.NoError(t, err)
+
+		require.WithinDuration(t, time.Now().Add(unknownKeyStateTTL),
+			m.generations.entries[targetPCR0].expires, time.Second)
 	})
 
 	// A candidate has no signing key yet, so it refuses signed requests.
@@ -1549,3 +1789,352 @@ func TestMetricsMiddleware(t *testing.T) {
 		})
 	}
 }
+
+func TestSignedRequestLimitRejectsBeforeReading(t *testing.T) {
+	limits := newSignedRequestLimiter()
+	limits.slots = make(chan struct{}, 1)
+	limits.slots <- struct{}{}
+	handler := limits.wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("an unadmitted request must not reach the application")
+	}))
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/orders",
+		iotest.ErrReader(io.ErrUnexpectedEOF),
+	)
+	request.Header.Set(signNonceHeader, strings.Repeat("ab", nonceNumDigits/2))
+	recorder := &signedLimitRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handler.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Equal(t, "close", recorder.Header().Get("Connection"))
+	require.Empty(t, recorder.Header().Get(signatureHeader))
+}
+
+func TestSignedRequestLimitIsSharedAcrossConnectionsAndRoutes(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			limits := newSignedRequestLimiter()
+			limits.slots = make(chan struct{}, 1)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/hold" {
+					close(entered)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				}
+				_, _ = io.WriteString(w, "ok")
+			})
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			secondTransport := server.Client().Transport.(*http.Transport).Clone()
+			t.Cleanup(secondTransport.CloseIdleConnections)
+			secondClient := &http.Client{Transport: secondTransport, Timeout: 3 * time.Second}
+			finished := make(chan error, 1)
+			firstRequest := newSignedLimitTestRequest(t, server.URL+"/hold", nil)
+			go func() {
+				response, err := server.Client().Do(firstRequest)
+				if err == nil {
+					_, err = io.Copy(io.Discard, response.Body)
+					_ = response.Body.Close()
+				}
+				finished <- err
+			}()
+			t.Cleanup(func() { close(release) })
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("first request did not reach the handler")
+			}
+
+			response, err := secondClient.Do(
+				newSignedLimitTestRequest(t, server.URL+"/enclave/v1/info", nil),
+			)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+			require.Equal(t, useHTTP2, response.ProtoMajor == 2)
+			_ = response.Body.Close()
+
+			response, err = secondClient.Get(server.URL + "/unsigned")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			_ = response.Body.Close()
+			release <- struct{}{}
+			require.NoError(t, <-finished)
+			require.Eventually(
+				t,
+				func() bool { return len(limits.slots) == 0 },
+				time.Second,
+				time.Millisecond,
+			)
+
+			response, err = secondClient.Do(
+				newSignedLimitTestRequest(t, server.URL+"/enclave/v1/info", nil),
+			)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			_ = response.Body.Close()
+		})
+	}
+}
+
+func TestSignedRequestUploadDeadline(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			limits := newSignedRequestLimiter()
+			limits.timeout = 100 * time.Millisecond
+			signedHandler := signedLimitTestHandler(
+				http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+					t.Error("a stalled upload must not reach the application")
+				}),
+			)
+			reading := make(chan struct{})
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(reading)
+				signedHandler.ServeHTTP(w, r)
+			})
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			reader, writer := io.Pipe()
+			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+			request := newSignedLimitTestRequest(t, server.URL, reader)
+			finished := make(chan struct{})
+			var response *http.Response
+			var err error
+			go func() {
+				response, err = server.Client().Do(request)
+				close(finished)
+			}()
+			select {
+			case <-reading:
+			case <-time.After(time.Second):
+				t.Fatal("request did not reach the body reader")
+			}
+			require.Eventually(
+				t,
+				func() bool { return len(limits.slots) == 0 },
+				time.Second,
+				time.Millisecond,
+				"the server must release capacity while the client is still stalled",
+			)
+			// Let the client's upload goroutine exit after observing the server-side timeout.
+			_ = writer.Close()
+			<-finished
+			// The shared write deadline may expire before a 408 can reach the client.
+			if err == nil {
+				require.Equal(t, http.StatusRequestTimeout, response.StatusCode)
+				require.Empty(t, response.Header.Get(signatureHeader))
+				_ = response.Body.Close()
+			}
+		})
+	}
+}
+
+func TestSignedRequestDeadlineCancelsUpstream(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			canceled := make(chan struct{})
+			upstream := httptest.NewServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/stall" {
+						<-r.Context().Done()
+						close(canceled)
+						return
+					}
+					_, _ = io.WriteString(w, "ok")
+				}),
+			)
+			t.Cleanup(upstream.Close)
+			upstreamURL, err := url.Parse(upstream.URL)
+			require.NoError(t, err)
+			limits := newSignedRequestLimiter()
+			limits.timeout = 150 * time.Millisecond
+			handler := signedLimitTestHandler(httputil.NewSingleHostReverseProxy(upstreamURL))
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			response, err := server.Client().
+				Do(newSignedLimitTestRequest(t, server.URL+"/stall", nil))
+			if err == nil {
+				require.NotEqual(t, http.StatusOK, response.StatusCode)
+				_ = response.Body.Close()
+			}
+			select {
+			case <-canceled:
+			case <-time.After(time.Second):
+				t.Fatal("the signed request deadline did not cancel the upstream request")
+			}
+			require.Eventually(
+				t,
+				func() bool { return len(limits.slots) == 0 },
+				time.Second,
+				time.Millisecond,
+			)
+			response, err = server.Client().
+				Do(newSignedLimitTestRequest(t, server.URL+"/healthy", nil))
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.NotEmpty(t, response.Header.Get(signatureHeader))
+			_ = response.Body.Close()
+		})
+	}
+}
+
+func TestSignedRequestDeadlinesDoNotAffectNextRequest(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			limits := newSignedRequestLimiter()
+			limits.timeout = 150 * time.Millisecond
+			handler := signedLimitTestHandler(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get(signNonceHeader) == "" {
+						time.Sleep(2 * limits.timeout)
+					}
+					_, _ = io.WriteString(w, "ok")
+				}),
+			)
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			for i := range 2 {
+				request := newSignedLimitTestRequest(t, server.URL, strings.NewReader("complete"))
+				reused := make(chan bool, 1)
+				if i == 1 {
+					request.Header.Del(signNonceHeader)
+					request = request.WithContext(
+						httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+							GotConn: func(info httptrace.GotConnInfo) { reused <- info.Reused },
+						}),
+					)
+				}
+				response, err := server.Client().Do(request)
+				require.NoError(t, err)
+				body, err := io.ReadAll(response.Body)
+				_ = response.Body.Close()
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, response.StatusCode)
+				require.Equal(t, "ok", string(body))
+				if i == 0 {
+					require.NotEmpty(t, response.Header.Get(signatureHeader))
+				} else {
+					require.True(t, <-reused, "exercise the same connection after a signed request")
+				}
+			}
+		})
+	}
+}
+
+func TestUnsignedStreamingBypassesSignedRequestDeadlines(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			limits := newSignedRequestLimiter()
+			limits.timeout = 50 * time.Millisecond
+			limits.slots = make(chan struct{}, 1)
+			limits.slots <- struct{}{}
+			handler := signedLimitTestHandler(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, hasDeadline := r.Context().Deadline()
+					if hasDeadline {
+						t.Error("unsigned requests must not inherit the signed request deadline")
+					}
+					_, _ = io.WriteString(w, "first\n")
+					w.(http.Flusher).Flush()
+					time.Sleep(2 * limits.timeout)
+					_, _ = io.WriteString(w, "last\n")
+				}),
+			)
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			response, err := server.Client().Get(server.URL)
+			require.NoError(t, err)
+			body, err := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			require.NoError(t, err)
+			require.Equal(t, "first\nlast\n", string(body))
+			require.Equal(t, http.StatusOK, response.StatusCode)
+		})
+	}
+}
+
+func TestSignedResponseDeadlineReleasesBlockedHTTP2Writer(t *testing.T) {
+	limits := newSignedRequestLimiter()
+	limits.timeout = 250 * time.Millisecond
+	wroteResponse := make(chan struct{})
+	handler := signedLimitTestHandler(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 64<<10))
+			close(wroteResponse)
+		}),
+	)
+	server := newSignedLimitTestServer(t, limits, true, handler)
+	conn, err := tls.Dial("tcp", server.Listener.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true, // The server uses a test certificate.
+		NextProtos:         []string{"h2"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+	_, err = io.WriteString(conn, http2.ClientPreface)
+	require.NoError(t, err)
+	frames := http2.NewFramer(conn, conn)
+	require.NoError(
+		t,
+		frames.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0}),
+	)
+	var headers bytes.Buffer
+	encoder := hpack.NewEncoder(&headers)
+	for _, field := range []hpack.HeaderField{
+		{Name: ":method", Value: http.MethodGet},
+		{Name: ":scheme", Value: "https"},
+		{Name: ":authority", Value: server.Listener.Addr().String()},
+		{Name: ":path", Value: "/"},
+		{Name: strings.ToLower(signNonceHeader), Value: strings.Repeat("ab", nonceNumDigits/2)},
+	} {
+		require.NoError(t, encoder.WriteField(field))
+	}
+	require.NoError(t, frames.WriteHeaders(http2.HeadersFrameParam{
+		StreamID: 1, BlockFragment: headers.Bytes(), EndHeaders: true, EndStream: true,
+	}))
+	select {
+	case <-wroteResponse:
+	case <-time.After(time.Second):
+		t.Fatal("request did not reach the application")
+	}
+	require.Len(t, limits.slots, 1, "retain capacity while the client cannot receive the body")
+	require.Eventually(
+		t,
+		func() bool { return len(limits.slots) == 0 },
+		2*time.Second,
+		time.Millisecond,
+	)
+}
+
+type signedLimitRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (r *signedLimitRecorder) SetWriteDeadline(time.Time) error { return nil }
+
+func newSignedLimitTestServer(
+	t *testing.T, limits *signedRequestLimiter, useHTTP2 bool, handler http.Handler,
+) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(limits.wrap(handler))
+	server.EnableHTTP2 = useHTTP2
+	server.StartTLS()
+	server.Client().Timeout = 3 * time.Second
+	t.Cleanup(server.Close)
+	return server
+}
+
+func newSignedLimitTestRequest(t *testing.T, endpoint string, body io.Reader) *http.Request {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodPost, endpoint, body)
+	require.NoError(t, err)
+	request.Header.Set(signNonceHeader, strings.Repeat("ab", nonceNumDigits/2))
+	return request
+}
+
+func signedLimitTestHandler(next http.Handler) http.Handler {
+	attestation := &AttestationData{}
+	attestation.SetResponseSigningKey(ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
+	return signResponses(attestation, next)
+}
+
+// genesisInfoOf is the genesis cache NewMigrator built for m.
+func genesisInfoOf(m Migrator) *ttlCache[*GenesisInfo] { return m.(*migrator).genesisInfo }

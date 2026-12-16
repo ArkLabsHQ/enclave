@@ -357,7 +357,7 @@ to 24 hours in both modes. Set `ENCLAVE_VERIFY_CLOCK_SOURCE` and
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ENCLAVE_APP_PORT` | `7074` | Port the application listens on. |
+| `ENCLAVE_APP_PORT` | `7074` | Port the application listens on. A port the runtime itself listens on is rejected, since the public proxy forwards to this port. |
 | `ENCLAVE_UPSTREAM` | `auto` | Runtime-to-application HTTP version. `h1` pins HTTP/1.1, `h2c` pins HTTP/2 cleartext and is required for gRPC, `auto` matches the inbound request. |
 | `ENCLAVE_FQDN` | `localhost` | Hostname for the TLS certificate. |
 | `ENCLAVE_VIPROXY_IN_ADDRS` | `127.0.0.1:80` | IMDS forwarder listen address. |
@@ -409,6 +409,7 @@ is disabled; the boot fails without it.
 | Variable | Default | Purpose |
 |---|---|---|
 | `ENCLAVE_MIGRATION_COOLDOWN` | `24h` | Overrides the wait between a candidate's attestation being adopted and the handoff committing: the abort window. Can be set in either production or dev mode; unset defaults to 24 hours in both. Must parse as a duration and must not be negative; an explicit `0s` disables the wait. EIF-baked, never read from the SSM overlay. |
+| `ENCLAVE_MIGRATION_READ_TTL` | `1m` | How long `/enclave/v1/migration` logs, KMS key states, and the migration status and candidate handoff that `/enclave/v1/info` and `/enclave/attestation` report are reused before they are read again; see [Key audit](#key-audit). The handoff itself always reads the intent log afresh. Must parse as a positive duration; one below `1s` is raised to `1s`, and one above `10m` capped to `10m`, with a warning. SSM-overridable within the same bounds, so served state may be up to `10m` old whatever the image sets. |
 | `ENCLAVE_LOG_SHIP_INTERVAL` | `10s` | Export cadence for the runtime's own logs, spans and metrics. The application's cadence is its own exporter's. |
 | `ENCLAVE_LOG_RETENTION_DAYS` | `30` | Retention applied to created log groups. |
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required | Child environment variable that receives the OTLP/HTTP base URL. Must be set in the image. SSM-overridable. |
@@ -679,7 +680,7 @@ passes the final application port to the child as described in
 
 | Parameter under `/<namespace>/<app>/enclave/env/` | Purpose |
 |---|---|
-| `ENCLAVE_APP_PORT` | Application listen port and runtime proxy target port. |
+| `ENCLAVE_APP_PORT` | Application listen port and runtime proxy target port. An overlay naming a port the runtime owns is refused, so it cannot aim the public proxy at a runtime listener or at the host behind the IMDS forwarder. |
 | `ENCLAVE_FQDN` | Certificate hostname. |
 | `ENCLAVE_USE_ACME` | `true` switches from self-signed to ACME. |
 | `ENCLAVE_ACME_DIRECTORY` | `letsencrypt-staging` or an `https://` directory URL. |
@@ -687,6 +688,7 @@ passes the final application port to the child as described in
 | `ENCLAVE_ACME_CA` | PEM CA bundle for a private ACME server. |
 | `ENCLAVE_OTEL_ENDPOINT_ENV` | Required name of the child's OTLP endpoint variable. |
 | `ENCLAVE_OTEL_TOKEN_ENV` | Required name of the child's OTLP bearer-token variable. |
+| `ENCLAVE_MIGRATION_READ_TTL` | How long served intent logs and key states are reused; a positive duration, held between `1s` and `10m`. Anything else fails the boot. |
 
 `ENCLAVE_FQDN` and the four ACME settings start with their baked values, which
 the overlay may replace; `ENCLAVE_FQDN` defaults to `localhost` and ACME to off.
@@ -785,9 +787,9 @@ preflight to any path in that namespace is answered `204` by the runtime.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/enclave/attestation?nonce=<40 hex>` | none | NSM attestation document, base64. The nonce is mandatory and echoed back. `user_data` is exactly 149 bytes: ASCII `sha256:`, the raw 32-byte SHA-256 of the TLS PublicKey, ASCII `ed25519:`, the raw 32-byte Ed25519 response-signing public key (all zero until state is established), ASCII `cooldown:`, the seconds left of the pending migration's cooldown, rounded up, as a big-endian uint64 (zero unless an intent is cooling down), then ASCII `pcr0:` and the raw 48-byte target PCR0 of a pending migration (all zero unless an intent is cooling down or eligible). While the intent log cannot be read the endpoint answers `500` rather than attest that no migration is pending. `503` until the application has been started, so always on a candidate. |
-| GET | `/enclave/v1/info` | none | Version, `status` (`candidate` until state is obtained, `starting` until the application has been started, then `ready`; `failed` with status 503 and an `error` when the boot stops at the permission preflight or telemetry, naming the missing grants for the preflight), for a candidate the predecessor offering it a handoff, PCR0, the predecessor PCR0 measured into the image, with its attestation once an adopted snapshot is published, migration status, application status, and the ancestor-key audit: every ancestor generation's PCR0, KMS key ID, and whether that key still exists, is pending deletion, or is gone. Signed on request; see [Signed responses](#signed-responses). |
-| GET | `/enclave/v1/migration?pcr0=<96 hex>` | none | The migration intent log written by `pcr0`, this enclave's by default, so third parties can verify each request and handoff; see [Verifying a migration](#verifying-a-migration). Each record is the intent object exactly as stored in the intent bucket, with the time S3 published it; attestations are left for verifiers to check. `pcr0` is accepted in either case; `400` unless it is 96 hex characters. Signed on request; see [Signed responses](#signed-responses). |
+| GET | `/enclave/attestation?nonce=<40 hex>` | none | NSM attestation document, base64. The nonce is mandatory and echoed back. `user_data` is exactly 149 bytes: ASCII `sha256:`, the raw 32-byte SHA-256 of the TLS PublicKey, ASCII `ed25519:`, the raw 32-byte Ed25519 response-signing public key (all zero until state is established), ASCII `cooldown:`, the seconds left of the pending migration's cooldown, rounded up, as a big-endian uint64 (zero unless an intent is cooling down), then ASCII `pcr0:` and the raw 48-byte target PCR0 of a pending migration (all zero unless an intent is cooling down or eligible). Both come from an intent log read reused for `ENCLAVE_MIGRATION_READ_TTL`, so a change to the log may take that long to show; the cooldown is measured on every request. While the intent log cannot be read the endpoint answers `500` rather than attest that no migration is pending. `503` until the application has been started, so always on a candidate. |
+| GET | `/enclave/v1/info` | none | Version, `status` (`candidate` until state is obtained, `starting` until the application has been started, then `ready`; `failed` with status 503 and an `error` when the boot stops at the permission preflight or telemetry, naming the missing grants for the preflight), for a candidate the predecessor offering it a handoff, PCR0, the predecessor PCR0 measured into the image, with its attestation once an adopted snapshot is published, migration status, application status, and `genesis`: the first generation's PCR0 and the state of its KMS key; see [Key audit](#key-audit). The migration status and a candidate's handoff come from intent log reads reused for `ENCLAVE_MIGRATION_READ_TTL`, so a change to a log may take that long to show; the cooldown is measured on every request. Signed on request; see [Signed responses](#signed-responses). |
+| GET | `/enclave/v1/migration?pcr0=<96 hex>` | none | The migration intent log written by `pcr0`, this enclave's by default, so third parties can verify each request and handoff; see [Verifying a migration](#verifying-a-migration). Each record is the intent object exactly as stored in the intent bucket, with the time S3 published it; attestations are left for verifiers to check. A handoff's record also carries `key`, the state of the KMS key it created; see [Key audit](#key-audit). `pcr0` is accepted in either case; `400` unless it is 96 hex characters. Signed on request; see [Signed responses](#signed-responses). |
 | GET | `/health` | none | `{"status":"ready"}` once the application has been started, `{"status":"initializing"}` with status 503 before, and `{"status":"upstream_exited"}` with status 503 after the application process exits. |
 | any | unmatched paths outside the `/enclave` namespace | none | Reverse-proxied to the application with `X-Forwarded-Proto: https`, replacing any value the client sent. `503` until the application has been started, so always on a candidate. |
 
@@ -865,11 +867,18 @@ the shared master seed can still derive keys for other PCR0 values.
 Requests without the header are proxied unchanged and stream as before.
 Signed requests and their responses are buffered whole before the signature is
 sent, so signed requests suit bounded bodies and unary gRPC calls, not uploads,
-downloads or streams. Each is capped at 4 MiB, gRPC's default receive limit: a
-larger request body is answered `413` before the application sees it, and a
-larger application response is aborted, so the client gets no response. Signed
+downloads or streams. Request bodies are capped at 1 MiB and response bodies at
+4 MiB: a larger request body is answered `413` before the application sees it,
+and a larger application response is aborted, so the client gets no response. Signed
 responses carry `Cache-Control: no-store`, since each answers a single nonce.
 The `502` for an unreachable application is signed like any other response.
+The public server admits at most 128 requests carrying the signing header at
+once, shared across routes and connections; excess requests receive an unsigned
+`503` before their bodies are read. The complete signed exchange uses a single
+one-minute deadline for uploading, application work, and writing the response.
+The deadline can terminate the response without a signature. It does not apply
+to unsigned streaming requests. HTTP/2
+connections allow at most 32 concurrent streams each.
 `/enclave/v1/info` and `/enclave/v1/migration` are signed the same way once the
 runtime holds its signing key; before that, as a candidate, a signed request to
 either is answered `503` while unsigned requests are served as usual. Other
@@ -920,39 +929,40 @@ async function signedFetch(url, init = {}, signingKey) {
 }
 ```
 
-#### Ancestor-key audit
+#### Key audit
 
 Each generation mints its own KMS key and migration is strictly additive, so a
 retired generation keeps a key that can still decrypt state until an operator
-deletes it. The `ancestry` block of `/enclave/v1/info` reports what became of
-those keys, newest first.
+deletes it. Each key is reported as `key: {id, state, checked_at}`:
 
-`complete` is true only when each predecessor's published `snapshot/<pcr0>`
-verifies, names the KMS key the link above it recorded, and the walk reaches a
-state with no predecessor. Missing, altered, malformed or cyclic state makes it
-false and `reason` explains the failure without exposing the underlying AWS
-error. The genesis generation is not repeated separately: it is the final
-verified state in the chain. The walk reads S3 only, never SSM.
+- on each handoff's record in `/enclave/v1/migration`, outside the attested
+  object: the key the handoff created for its target, as its snapshot names it;
+- as `genesis.key` in `/enclave/v1/info`: the first generation's key, the one
+  no handoff created.
 
 | `state` | Meaning |
 |---|---|
 | `exists` | `DescribeKey` reports that the key is present and not scheduled for deletion. |
 | `pending_deletion` | Deletion is scheduled. |
 | `deleted` | KMS no longer knows the key. This generation can no longer decrypt anything. |
-| `unknown` | The state could not be read. The cause is logged, not published: the AWS error names role ARNs and account IDs, and this endpoint is unauthenticated. |
+| `unknown` | The state could not be read. The cause is logged, not published: the AWS error names role ARNs and account IDs, and these endpoints are unauthenticated. |
 
 `unknown` never means deleted. Only KMS reporting the key as absent produces
 `deleted`, so a permissions failure or a KMS outage can never be read as proof
 that a retired generation was retired.
 
-The block is a cached snapshot, rebuilt once at boot and then daily: `checked_at`
-is when it was built, and is `null` before the first probe completes. Reading it
-never calls SSM or KMS, so the endpoint cannot be made slow or unavailable by
-either.
+A state is read from KMS when asked for and reused for
+`ENCLAVE_MIGRATION_READ_TTL`, a minute by default; `checked_at` is when it was
+read. An `unknown` state is reused for only thirty seconds, so a throttled or
+failed read is retried soon. Intent logs are reused for the same TTL, and no
+longer than the key states they carry. The SSM overlay can raise the TTL to its
+`10m` cap, and a log carries no read time, so allow for one up to ten minutes old.
 
-The chain has no length cap. A corrupt chain still terminates: a repeated
-PCR0/key identity stops the walk and is reported through `complete` and
-`reason`.
+`genesis` is found once per boot, before anything is decrypted or published:
+each snapshot's predecessor is followed through the published `snapshot/<pcr0>`
+objects until one has none. Each must verify and name the KMS key the snapshot
+above it recorded; a missing, altered or cyclic chain, or an unreadable store,
+stops the boot. The lookup reads S3 only, never SSM.
 
 ### Internal listener, TCP 127.0.0.1:8080
 
@@ -1067,7 +1077,7 @@ the same name and path keeps access to its keys. Anyone who can create and
 assume a role with that ARN gets the role's key permissions, but decrypting
 still requires the PCR0 attestation.
 
-`DescribeKey` is read-only and only reports whether ancestor keys were deleted.
+`DescribeKey` is read-only and only reports key states for the [key audit](#key-audit).
 Each key's `EnclaveOperations` statement already grants it to the role that
 created the key, so this grant only matters for unlocked ancestor keys created
 under another role, which otherwise read `unknown`.
@@ -1164,8 +1174,11 @@ answer wins. Predecessor replicas share the challenge and intent chain.
    is unnecessary and is ignored.
 4. After the cooldown, the predecessor creates the successor's KMS key and
    encrypts the seed and TLS key under it. Nothing has left the enclave yet. It
-   then re-checks the intent and its migration lease, and records one
-   `finalised` intent carrying the successor's snapshot.
+   then re-checks the intent, the abort parameter and its migration lease, and
+   records one `finalised` intent carrying the successor's snapshot.
+   The abort is re-read because minting the key takes seconds and only a poll
+   records an abort; a write that lands in the instant before the record is
+   still too late, so abort during the cooldown rather than on its expiry.
    Its attestation is the transition receipt. That record is the handoff: the
    commit, the release of the ciphertexts and the audit trail are the same
    locked write.
@@ -1199,8 +1212,9 @@ first. A different target can then be requested without restarting the
 predecessor.
 
 **Retiring keys.** Keep a generation's key if you may need to boot it again.
-Otherwise, schedule deletion out of band and check the successor's signed
-`/enclave/v1/info` response until the ancestor reports `state: "deleted"`.
+Otherwise, schedule deletion out of band and read the key's signed `state`
+until it is `deleted`: on the handoff that created it, in its predecessor's
+`/enclave/v1/migration` log, or as `genesis.key` in `/enclave/v1/info`.
 `pending_deletion` is reversible: the instance role can call `CancelKeyDeletion`
 and then `EnableKey` to restore access. To prevent that role from cancelling a
 retirement, attach a deny scoped to the retired key before scheduling deletion:
@@ -1213,9 +1227,9 @@ retirement, attach a deny scoped to the retired key before scheduling deletion:
 }
 ```
 
-The deny overrides the key policy's allow. Retain the ancestor's locked snapshot
-so the audit can follow the lineage; missing or unverifiable state makes ancestry
-incomplete and does not prove retirement.
+The deny overrides the key policy's allow. Retain the ancestors' locked
+snapshots: the genesis lookup follows them, and without them the enclave does
+not boot.
 
 ### Migration compatibility
 
@@ -1376,7 +1390,9 @@ attestation; verifiers check each one.
     {"published_at": "2026-11-02T12:00:05Z",
      "object": {"schema": "enclave.migration_intent.v1", "sequence": 2,
                 "action": "finalised", "target_pcr0": "<this enclave>",
-                "attestation": "<base64>", "finalised_snapshot": "<base64>"}}
+                "attestation": "<base64>", "finalised_snapshot": "<base64>"},
+     "key": {"id": "<key ID>", "state": "exists",
+             "checked_at": "2026-11-03T09:00:00Z"}}
   ]
 }
 ```
@@ -1401,11 +1417,14 @@ replayed in transit. It checks:
   ignores it;
 - each handoff: at least `--min-cooldown` (default `24h`) between the request's
   publication and the handoff's attestation, the runtime's own rule;
-- the chain: the enclave at `--expected-pcr0` is reached from genesis.
+- the chain: the enclave at `--expected-pcr0` is reached from genesis;
+- the genesis: the enclave's reported `genesis.pcr0`, when it reports one, is
+  `--genesis-pcr0`.
 
 Each log is resolved by the same rules the runtime uses, shared through
 `internal/migration`, and the command reports what it shows: every migration
-handed off (target, request and finalisation), any pending migration (a request
+handed off (target, request, finalisation and the state of the key it
+created), the genesis key's state, any pending migration (a request
 in force that is neither finalised nor aborted), and tied records that block a
 handoff until an abort. A check that fails does not stop the walk: a handoff
 that did not wait the cooldown is still followed, and every failure is printed.
@@ -1413,8 +1432,9 @@ It prints one line per record, finding and failure, then a summary, and exits
 non-zero if any check failed. With `--json` it prints the same as one JSON
 object on stdout instead, for scripts: `generations`, genesis first, each with
 its `pcr0`, `records`, `handoffs` (each a `request` and its `finalised`
-record, whose `target_pcr0` is the next generation), `pending`, `ambiguous` and
-`ignored`, then `failures`.
+record, whose `target_pcr0` is the next generation, and its `key`), `pending`,
+`ambiguous` and `ignored`, then `genesis` and `failures`. Key states are
+reported, never checked.
 
 The chain rests on the attested handoff records and on the genesis PCR0 you
 supply; the intent logs alone cannot show that a generation had no predecessor.

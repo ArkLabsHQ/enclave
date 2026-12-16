@@ -21,9 +21,9 @@ import (
 	"net/http/httputil"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
+	"github.com/ArkLabsHQ/enclave/internal/migration"
 	"github.com/ArkLabsHQ/enclave/internal/signing"
 	"github.com/ArkLabsHQ/enclave/runtime/nitriding"
 	"go.opentelemetry.io/otel"
@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/netutil"
 )
 
 const (
@@ -42,8 +43,16 @@ const (
 	signatureHeader = "X-Enclave-Signature"
 	timestampHeader = "X-Enclave-Timestamp"
 
-	// Caps each buffered signed body; 4 MiB is gRPC's default receive limit.
-	maxSignedBytes = 4 << 20
+	publicReadHeaderTimeout = 5 * time.Second
+	publicIdleTimeout       = 60 * time.Second
+	maxPublicConnections    = 1024
+	maxPublicHTTP2Streams   = 32
+
+	maxSignedRequestBytes  = 1 << 20
+	maxSignedResponseBytes = 4 << 20
+
+	maxBufferedSignedRequests = 128
+	signedRequestTimeout      = time.Minute
 )
 
 var (
@@ -61,6 +70,7 @@ type RuntimeInfo struct {
 	Version                  string           `json:"version"`
 	Status                   string           `json:"status"`
 	Candidate                *CandidateInfo   `json:"candidate,omitempty"`
+	CurrentPCR0              string           `json:"current_pcr0"`
 	PreviousPCR0             string           `json:"previous_pcr0"`
 	PreviousPCR0Attestation  string           `json:"previous_pcr0_attestation,omitempty"`
 	MigrationCooldownSeconds int              `json:"migration_cooldown_seconds"`
@@ -68,16 +78,21 @@ type RuntimeInfo struct {
 	Migration                *MigrationStatus `json:"migration"`
 	UpstreamApp              UpstreamAppInfo  `json:"upstream_app"`
 	KMSKeyLocked             bool             `json:"kms_key_locked"`
-	Ancestry                 *AncestryInfo    `json:"ancestry,omitempty"`
+	Genesis                  *GenesisInfo     `json:"genesis,omitempty"`
 	// Error says why boot stopped, when Status is failed.
 	Error string `json:"error,omitempty"`
+}
+
+// GenesisInfo is the chain's first generation and its KMS key's status.
+type GenesisInfo struct {
+	PCR0 string                 `json:"pcr0"`
+	Key  migration.KMSKeyStatus `json:"key"`
 }
 
 type Servers interface {
 	Start(ctx context.Context, cfg Config) error
 	ConfigureEnclaveInfoHandler(migrator Migrator) error
 	ReportBootFailure(err error)
-	SetAncestry(ctx context.Context, ancestry Ancestry)
 }
 
 type servers struct {
@@ -88,8 +103,7 @@ type servers struct {
 	em  *http.ServeMux
 	rt  RuntimeState
 
-	attData  *AttestationData
-	ancestry atomic.Value // Ancestry, set once state is established
+	attData *AttestationData
 }
 
 func SetupHttpServers(
@@ -150,8 +164,12 @@ func SetupHttpServers(
 	im.Handle("/v1/", sm)
 	im.Handle("/health", sm)
 
+	signedRequests := newSignedRequestLimiter()
 	ext := &http.Server{
-		Handler: metricsMiddleware(telemetry, true)(em),
+		Handler:           metricsMiddleware(telemetry, true)(signedRequests.wrap(em)),
+		ReadHeaderTimeout: publicReadHeaderTimeout,
+		IdleTimeout:       publicIdleTimeout,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: maxPublicHTTP2Streams},
 		TLSConfig: &tls.Config{
 			GetCertificate: certCallback(rt),
 			MinVersion:     tls.VersionTLS12,
@@ -195,7 +213,7 @@ func (s *servers) Start(ctx context.Context, cfg Config) error {
 
 	go func() {
 		if err := s.ext.ServeTLS(
-			public,
+			netutil.LimitListener(public, maxPublicConnections),
 			"",
 			"",
 		); err != nil &&
@@ -233,35 +251,23 @@ func registerRuntimeV1Handlers(
 	)
 }
 
-// SetAncestry starts the audit after boot establishes lineage.
-func (s *servers) SetAncestry(ctx context.Context, ancestry Ancestry) {
-	ancestry.Start(ctx)
-	s.ancestry.Store(ancestry)
-}
-
 func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 	info := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
 		migrationStatus, err := migrator.MigrationStatus(r.Context())
 		if err != nil {
-			http.Error(w, fmt.Sprintf("failed to get migration status: %v", err),
-				migrationHTTPStatus(err))
+			slog.Warn("could not read migration status", "error", err)
+			http.Error(w, "could not read migration status", migrationHTTPStatus(err))
 			return
 		}
 
 		prevInfo, err := migrator.PreviousPCR0Info(r.Context())
 		if err != nil {
-			http.Error(w, fmt.Sprintf("failed to get previous PCR0 info: %v", err),
-				http.StatusInternalServerError)
+			slog.Warn("could not read previous PCR0", "error", err)
+			http.Error(w, "could not read previous PCR0", http.StatusInternalServerError)
 			return
 		}
-		// Snapshot is local and cannot fail.
-		var ancestryInfo *AncestryInfo
-		if ancestry, ok := s.ancestry.Load().(Ancestry); ok {
-			ancestryInfo = ancestry.Snapshot()
-		}
-
 		status := s.rt.Status()
 		var candidate *CandidateInfo
 		if status == runtimeStatusCandidate {
@@ -276,6 +282,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 			Version:                  Version,
 			Status:                   status,
 			Candidate:                candidate,
+			CurrentPCR0:              migrator.CurrentPCR0(),
 			PreviousPCR0:             prevInfo.PCR0,
 			PreviousPCR0Attestation:  prevInfo.Attestation,
 			MigrationCooldownSeconds: int(s.cfg.MigrationCooldown.Seconds()),
@@ -283,7 +290,7 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 			Migration:                migrationStatus,
 			UpstreamApp:              s.rt.UpstreamAppInfo(),
 			KMSKeyLocked:             s.cfg.KMSLocked,
-			Ancestry:                 ancestryInfo,
+			Genesis:                  migrator.GenesisInfo(r.Context()),
 		})
 	}
 	// Signed on request like application responses, once the signing key exists.
@@ -319,6 +326,9 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 }
 
 // ReportBootFailure exposes startup errors before telemetry is available.
+// ReportBootFailure serves err verbatim: these failures happen before telemetry
+// starts, so a production enclave has no other channel. Sanitising it would
+// leave a misconfigured deployment with no readable reason anywhere.
 func (s *servers) ReportBootFailure(err error) {
 	s.rm.HandleFunc("GET /enclave/v1/info", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -565,11 +575,19 @@ func signResponses(attData *AttestationData, next http.Handler) http.Handler {
 			return
 		}
 		// The request body is signed too, so read it before the app does.
-		reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedBytes))
+		reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedRequestBytes))
 		if err != nil {
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() {
+				http.Error(w, "request body timed out", http.StatusRequestTimeout)
 				return
 			}
 			http.Error(w, "read request body", http.StatusBadRequest)
@@ -704,7 +722,7 @@ func (b *bufferedResponse) normalizeTrailers() {
 func (b *bufferedResponse) Header() http.Header    { return b.header }
 func (b *bufferedResponse) WriteHeader(status int) { b.status = status }
 func (b *bufferedResponse) Write(p []byte) (int, error) {
-	if b.tooLarge || len(p) > maxSignedBytes-b.body.Len() {
+	if b.tooLarge || len(p) > maxSignedResponseBytes-b.body.Len() {
 		b.tooLarge = true
 		return 0, errors.New("response body too large")
 	}
@@ -836,8 +854,81 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap exposes the real writer for deadlines and proxied upgrades.
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *statusWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
+	}
+}
+
+// signedRequestLimiter shares capacity across all public routes and connections.
+type signedRequestLimiter struct {
+	slots   chan struct{}
+	timeout time.Duration
+}
+
+type signedRequestBody struct {
+	io.ReadCloser
+	controller *http.ResponseController
+}
+
+func (l *signedRequestLimiter) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values(signNonceHeader)) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), l.timeout)
+		defer cancel()
+		controller := http.NewResponseController(w)
+		deadline, _ := ctx.Deadline()
+		if err := controller.SetWriteDeadline(deadline); err != nil {
+			http.Error(w, "cannot set signed response deadline", http.StatusInternalServerError)
+			return
+		}
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+
+		select {
+		case l.slots <- struct{}{}:
+			defer func() { <-l.slots }()
+		default:
+			// Do not drain an unadmitted HTTP/1 body before sending the rejection.
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+			http.Error(w, "too many signed requests", http.StatusServiceUnavailable)
+			_ = controller.Flush()
+			return
+		}
+
+		if err := controller.SetReadDeadline(deadline); err != nil {
+			http.Error(w, "cannot set signed request deadline", http.StatusInternalServerError)
+			return
+		}
+		r = r.WithContext(ctx)
+		r.Body = &signedRequestBody{ReadCloser: r.Body, controller: controller}
+		next.ServeHTTP(w, r)
+		// Keep the slot and write deadline until buffered output reaches the client.
+		_ = controller.Flush()
+	})
+}
+
+func (b *signedRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		// A completed upload must not time out while the application is working.
+		_ = b.controller.SetReadDeadline(time.Time{})
+	}
+	return n, err
+}
+
+func newSignedRequestLimiter() *signedRequestLimiter {
+	return &signedRequestLimiter{
+		slots:   make(chan struct{}, maxBufferedSignedRequests),
+		timeout: signedRequestTimeout,
 	}
 }

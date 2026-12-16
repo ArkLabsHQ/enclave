@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"sync"
 	"time"
@@ -346,7 +345,7 @@ func (l *Lease) get(ctx context.Context) (leaseDocV1, string, error) {
 	}
 	defer func() { _ = out.Body.Close() }()
 
-	raw, err := io.ReadAll(out.Body)
+	raw, err := readBoundedBody(out.Body)
 	if err != nil {
 		return leaseDocV1{}, "", fmt.Errorf("read lease %q: %w", l.key, err)
 	}

@@ -223,6 +223,8 @@ let
     ENCLAVE_VERIFY_CLOCK_SOURCE = "true";
     ENCLAVE_INSECURE_VERIFY_SKIPPED = "true";
     ENCLAVE_MIGRATION_COOLDOWN = "${toString migrationCooldownSeconds}s";
+    # The 60s cooldown would otherwise pass inside one cached read.
+    ENCLAVE_MIGRATION_READ_TTL = "1s";
     ENCLAVE_APP_NAME = "testapp";
     ENCLAVE_NAMESPACE = "ark/e2e/dev";
     ENCLAVE_AWS_REGION = "us-east-1";

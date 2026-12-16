@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/netutil"
 )
 
 const (
@@ -42,8 +43,16 @@ const (
 	signatureHeader = "X-Enclave-Signature"
 	timestampHeader = "X-Enclave-Timestamp"
 
-	// Caps each buffered signed body; 4 MiB is gRPC's default receive limit.
-	maxSignedBytes = 4 << 20
+	publicReadHeaderTimeout = 5 * time.Second
+	publicIdleTimeout       = 60 * time.Second
+	maxPublicConnections    = 1024
+	maxPublicHTTP2Streams   = 32
+
+	maxSignedRequestBytes  = 1 << 20
+	maxSignedResponseBytes = 4 << 20
+
+	maxBufferedSignedRequests = 128
+	signedRequestTimeout      = time.Minute
 )
 
 var (
@@ -155,8 +164,12 @@ func SetupHttpServers(
 	im.Handle("/v1/", sm)
 	im.Handle("/health", sm)
 
+	signedRequests := newSignedRequestLimiter()
 	ext := &http.Server{
-		Handler: metricsMiddleware(telemetry, true)(em),
+		Handler:           metricsMiddleware(telemetry, true)(signedRequests.wrap(em)),
+		ReadHeaderTimeout: publicReadHeaderTimeout,
+		IdleTimeout:       publicIdleTimeout,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: maxPublicHTTP2Streams},
 		TLSConfig: &tls.Config{
 			GetCertificate: certCallback(rt),
 			MinVersion:     tls.VersionTLS12,
@@ -200,7 +213,7 @@ func (s *servers) Start(ctx context.Context, cfg Config) error {
 
 	go func() {
 		if err := s.ext.ServeTLS(
-			public,
+			netutil.LimitListener(public, maxPublicConnections),
 			"",
 			"",
 		); err != nil &&
@@ -562,11 +575,19 @@ func signResponses(attData *AttestationData, next http.Handler) http.Handler {
 			return
 		}
 		// The request body is signed too, so read it before the app does.
-		reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedBytes))
+		reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedRequestBytes))
 		if err != nil {
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() {
+				http.Error(w, "request body timed out", http.StatusRequestTimeout)
 				return
 			}
 			http.Error(w, "read request body", http.StatusBadRequest)
@@ -701,7 +722,7 @@ func (b *bufferedResponse) normalizeTrailers() {
 func (b *bufferedResponse) Header() http.Header    { return b.header }
 func (b *bufferedResponse) WriteHeader(status int) { b.status = status }
 func (b *bufferedResponse) Write(p []byte) (int, error) {
-	if b.tooLarge || len(p) > maxSignedBytes-b.body.Len() {
+	if b.tooLarge || len(p) > maxSignedResponseBytes-b.body.Len() {
 		b.tooLarge = true
 		return 0, errors.New("response body too large")
 	}
@@ -833,13 +854,81 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap exposes the real writer for deadlines and proxied upgrades.
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *statusWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
 }
 
-// Unwrap exposes the real writer, so a proxied upgrade can still hijack the socket.
-func (w *statusWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
+// signedRequestLimiter shares capacity across all public routes and connections.
+type signedRequestLimiter struct {
+	slots   chan struct{}
+	timeout time.Duration
+}
+
+type signedRequestBody struct {
+	io.ReadCloser
+	controller *http.ResponseController
+}
+
+func (l *signedRequestLimiter) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values(signNonceHeader)) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), l.timeout)
+		defer cancel()
+		controller := http.NewResponseController(w)
+		deadline, _ := ctx.Deadline()
+		if err := controller.SetWriteDeadline(deadline); err != nil {
+			http.Error(w, "cannot set signed response deadline", http.StatusInternalServerError)
+			return
+		}
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+
+		select {
+		case l.slots <- struct{}{}:
+			defer func() { <-l.slots }()
+		default:
+			// Do not drain an unadmitted HTTP/1 body before sending the rejection.
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+			http.Error(w, "too many signed requests", http.StatusServiceUnavailable)
+			_ = controller.Flush()
+			return
+		}
+
+		if err := controller.SetReadDeadline(deadline); err != nil {
+			http.Error(w, "cannot set signed request deadline", http.StatusInternalServerError)
+			return
+		}
+		r = r.WithContext(ctx)
+		r.Body = &signedRequestBody{ReadCloser: r.Body, controller: controller}
+		next.ServeHTTP(w, r)
+		// Keep the slot and write deadline until buffered output reaches the client.
+		_ = controller.Flush()
+	})
+}
+
+func (b *signedRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		// A completed upload must not time out while the application is working.
+		_ = b.controller.SetReadDeadline(time.Time{})
+	}
+	return n, err
+}
+
+func newSignedRequestLimiter() *signedRequestLimiter {
+	return &signedRequestLimiter{
+		slots:   make(chan struct{}, maxBufferedSignedRequests),
+		timeout: signedRequestTimeout,
+	}
 }

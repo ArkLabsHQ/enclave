@@ -867,11 +867,18 @@ the shared master seed can still derive keys for other PCR0 values.
 Requests without the header are proxied unchanged and stream as before.
 Signed requests and their responses are buffered whole before the signature is
 sent, so signed requests suit bounded bodies and unary gRPC calls, not uploads,
-downloads or streams. Each is capped at 4 MiB, gRPC's default receive limit: a
-larger request body is answered `413` before the application sees it, and a
-larger application response is aborted, so the client gets no response. Signed
+downloads or streams. Request bodies are capped at 1 MiB and response bodies at
+4 MiB: a larger request body is answered `413` before the application sees it,
+and a larger application response is aborted, so the client gets no response. Signed
 responses carry `Cache-Control: no-store`, since each answers a single nonce.
 The `502` for an unreachable application is signed like any other response.
+The public server admits at most 128 requests carrying the signing header at
+once, shared across routes and connections; excess requests receive an unsigned
+`503` before their bodies are read. The complete signed exchange uses a single
+one-minute deadline for uploading, application work, and writing the response.
+The deadline can terminate the response without a signature. It does not apply
+to unsigned streaming requests. HTTP/2
+connections allow at most 32 concurrent streams each.
 `/enclave/v1/info` and `/enclave/v1/migration` are signed the same way once the
 runtime holds its signing key; before that, as a candidate, a signed request to
 either is answered `503` while unsigned requests are served as usual. Other

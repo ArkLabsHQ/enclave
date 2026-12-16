@@ -8,10 +8,12 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
@@ -37,6 +41,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 type migrationControlMigrator struct {
@@ -113,6 +119,144 @@ func TestServersStartReturnsBindErrors(t *testing.T) {
 		}
 		err := s.Start(context.Background(), Config{ExtPort: uint16(port)})
 		require.ErrorContains(t, err, "public listener")
+	})
+}
+
+func TestPublicServerConnectionLimits(t *testing.T) {
+	const timeout = 250 * time.Millisecond
+	logger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { slog.SetDefault(logger) })
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "first\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-time.After(2 * timeout):
+			_, _ = io.WriteString(w, "second\n")
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(app.Close)
+	appURL, err := url.Parse(app.URL)
+	require.NoError(t, err)
+
+	rt := NewRuntimeState()
+	key := newTestTLSKey(t)
+	certPEM := issueTestCertWithKey(t, "localhost", time.Now().Add(time.Hour), key)
+	certDER, _ := pem.Decode(certPEM)
+	require.NotNil(t, certDER)
+	rt.SetTLSCertCallback(func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return &tls.Certificate{Certificate: [][]byte{certDER.Bytes}, PrivateKey: key}, nil
+	})
+	rt.NotifyReady()
+	s := SetupHttpServers(rt, Config{AppWebSrv: appURL}, &nsmW{},
+		NewTelemetry(testCfg, nil), &AttestationData{}, "token").(*servers)
+	require.Equal(t, publicReadHeaderTimeout, s.ext.ReadHeaderTimeout)
+	require.Equal(t, publicIdleTimeout, s.ext.IdleTimeout)
+	require.Equal(t, maxPublicHTTP2Streams, s.ext.HTTP2.MaxConcurrentStreams)
+	require.Zero(t, s.ext.ReadTimeout)
+	require.Zero(t, s.ext.WriteTimeout)
+	s.ext.ReadHeaderTimeout = timeout
+	s.em.HandleFunc("/hold", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+
+	port, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := port.Addr().String()
+	cfg := Config{ExtPort: uint16(port.Addr().(*net.TCPAddr).Port)}
+	require.NoError(t, port.Close())
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() {
+		cancel()
+		_ = s.ext.Close()
+		_ = s.int.Close()
+	})
+	require.NoError(t, s.Start(ctx, cfg))
+
+	clientTLS := &tls.Config{
+		InsecureSkipVerify: true, // The server uses a test certificate.
+		NextProtos:         []string{"http/1.1"},
+	}
+	dial := func(t *testing.T, useTLS bool) net.Conn {
+		t.Helper()
+		d := &net.Dialer{Timeout: 2 * time.Second}
+		var conn net.Conn
+		var err error
+		if useTLS {
+			conn, err = tls.DialWithDialer(d, "tcp", addr, clientTLS)
+		} else {
+			conn, err = d.Dial("tcp", addr)
+		}
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+		return conn
+	}
+	get := func(t *testing.T, conn net.Conn, path string) *http.Response {
+		t.Helper()
+		_, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", path)
+		require.NoError(t, err)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return resp
+	}
+
+	t.Run("http2_advertises_stream_limit", func(t *testing.T) {
+		conn, err := tls.Dial("tcp", addr, &tls.Config{
+			InsecureSkipVerify: true, // The server uses a test certificate.
+			NextProtos:         []string{"h2"},
+		})
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+		_, err = io.WriteString(conn, http2.ClientPreface)
+		require.NoError(t, err)
+		frames := http2.NewFramer(conn, conn)
+		require.NoError(t, frames.WriteSettings())
+		frame, err := frames.ReadFrame()
+		require.NoError(t, err)
+		settings, ok := frame.(*http2.SettingsFrame)
+		require.True(t, ok, "the first HTTP/2 server frame must contain its settings")
+		streams, ok := settings.Value(http2.SettingMaxConcurrentStreams)
+		require.True(t, ok)
+		require.EqualValues(t, maxPublicHTTP2Streams, streams)
+	})
+
+	t.Run("proxy_stream_survives_header_timeout", func(t *testing.T) {
+		resp := get(t, dial(t, true), "/stream")
+		defer func() { _ = resp.Body.Close() }()
+		reader := bufio.NewReader(resp.Body)
+		for _, want := range []string{"first\n", "second\n"} {
+			got, err := reader.ReadString('\n')
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+	})
+
+	t.Run("connection_cap_releases_a_slot", func(t *testing.T) {
+		var first net.Conn
+		for i := range maxPublicConnections {
+			conn := dial(t, true)
+			// An active response holds a slot without a header or idle timeout.
+			_ = get(t, conn, "/hold")
+			if i == 0 {
+				first = conn
+			}
+		}
+		overflow := tls.Client(dial(t, false), clientTLS)
+		handshake := make(chan error, 1)
+		go func() { handshake <- overflow.HandshakeContext(t.Context()) }()
+		select {
+		case err := <-handshake:
+			t.Fatalf("connection beyond the cap reached TLS; handshake error: %v", err)
+		case <-time.After(timeout):
+		}
+		require.NoError(t, first.Close())
+		require.NoError(t, <-handshake, "closing a connection must release its slot")
 	})
 }
 
@@ -1268,7 +1412,7 @@ func TestSignedRequestSizeLimit(t *testing.T) {
 			h := signResponses(attData, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				called = true
 			}))
-			body := strings.NewReader(strings.Repeat("x", maxSignedBytes+1))
+			body := strings.NewReader(strings.Repeat("x", maxSignedRequestBytes+1))
 			req := httptest.NewRequest(http.MethodPost, "/orders", body)
 			if unknownLength {
 				req.ContentLength = -1
@@ -1290,18 +1434,18 @@ func TestSignedResponseSizeLimit(t *testing.T) {
 		h := signResponses(attData, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(r.Body)
 			require.NoError(t, err)
-			require.Len(t, body, maxSignedBytes)
-			n, err := w.Write(make([]byte, maxSignedBytes))
+			require.Len(t, body, maxSignedRequestBytes)
+			n, err := w.Write(make([]byte, maxSignedResponseBytes))
 			require.NoError(t, err)
-			require.Equal(t, maxSignedBytes, n)
+			require.Equal(t, maxSignedResponseBytes, n)
 		}))
 		req := httptest.NewRequest(http.MethodPost, "/orders",
-			bytes.NewReader(make([]byte, maxSignedBytes)))
+			bytes.NewReader(make([]byte, maxSignedRequestBytes)))
 		req.Header.Set(signNonceHeader, strings.Repeat("ab", nonceNumDigits/2))
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
 		require.Equal(t, http.StatusOK, rr.Code)
-		require.Equal(t, maxSignedBytes, rr.Body.Len())
+		require.Equal(t, maxSignedResponseBytes, rr.Body.Len())
 		require.NotEmpty(t, rr.Header().Get(signatureHeader))
 	})
 
@@ -1311,7 +1455,7 @@ func TestSignedResponseSizeLimit(t *testing.T) {
 		var overflowErr, laterErr error
 		h := signResponses(attData, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte("prefix"))
-			_, overflowErr = w.Write(make([]byte, maxSignedBytes))
+			_, overflowErr = w.Write(make([]byte, maxSignedResponseBytes))
 			// This fits if overflow merely rejects the previous Write and forgets it.
 			_, laterErr = w.Write([]byte("tail"))
 		}))
@@ -1328,7 +1472,7 @@ func TestSignedResponseSizeLimit(t *testing.T) {
 
 	t.Run("an oversized proxied response drops the connection", func(t *testing.T) {
 		app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.Copy(w, strings.NewReader(strings.Repeat("x", maxSignedBytes+1)))
+			_, _ = io.Copy(w, strings.NewReader(strings.Repeat("x", maxSignedResponseBytes+1)))
 		}))
 		t.Cleanup(app.Close)
 		appURL, err := url.Parse(app.URL)
@@ -1644,6 +1788,352 @@ func TestMetricsMiddleware(t *testing.T) {
 			require.Equal(t, tc.level, record["level"])
 		})
 	}
+}
+
+func TestSignedRequestLimitRejectsBeforeReading(t *testing.T) {
+	limits := newSignedRequestLimiter()
+	limits.slots = make(chan struct{}, 1)
+	limits.slots <- struct{}{}
+	handler := limits.wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("an unadmitted request must not reach the application")
+	}))
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/orders",
+		iotest.ErrReader(io.ErrUnexpectedEOF),
+	)
+	request.Header.Set(signNonceHeader, strings.Repeat("ab", nonceNumDigits/2))
+	recorder := &signedLimitRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handler.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Equal(t, "close", recorder.Header().Get("Connection"))
+	require.Empty(t, recorder.Header().Get(signatureHeader))
+}
+
+func TestSignedRequestLimitIsSharedAcrossConnectionsAndRoutes(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			limits := newSignedRequestLimiter()
+			limits.slots = make(chan struct{}, 1)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/hold" {
+					close(entered)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				}
+				_, _ = io.WriteString(w, "ok")
+			})
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			secondTransport := server.Client().Transport.(*http.Transport).Clone()
+			t.Cleanup(secondTransport.CloseIdleConnections)
+			secondClient := &http.Client{Transport: secondTransport, Timeout: 3 * time.Second}
+			finished := make(chan error, 1)
+			firstRequest := newSignedLimitTestRequest(t, server.URL+"/hold", nil)
+			go func() {
+				response, err := server.Client().Do(firstRequest)
+				if err == nil {
+					_, err = io.Copy(io.Discard, response.Body)
+					_ = response.Body.Close()
+				}
+				finished <- err
+			}()
+			t.Cleanup(func() { close(release) })
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("first request did not reach the handler")
+			}
+
+			response, err := secondClient.Do(
+				newSignedLimitTestRequest(t, server.URL+"/enclave/v1/info", nil),
+			)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+			require.Equal(t, useHTTP2, response.ProtoMajor == 2)
+			_ = response.Body.Close()
+
+			response, err = secondClient.Get(server.URL + "/unsigned")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			_ = response.Body.Close()
+			release <- struct{}{}
+			require.NoError(t, <-finished)
+			require.Eventually(
+				t,
+				func() bool { return len(limits.slots) == 0 },
+				time.Second,
+				time.Millisecond,
+			)
+
+			response, err = secondClient.Do(
+				newSignedLimitTestRequest(t, server.URL+"/enclave/v1/info", nil),
+			)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			_ = response.Body.Close()
+		})
+	}
+}
+
+func TestSignedRequestUploadDeadline(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			limits := newSignedRequestLimiter()
+			limits.timeout = 100 * time.Millisecond
+			signedHandler := signedLimitTestHandler(
+				http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+					t.Error("a stalled upload must not reach the application")
+				}),
+			)
+			reading := make(chan struct{})
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(reading)
+				signedHandler.ServeHTTP(w, r)
+			})
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			reader, writer := io.Pipe()
+			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+			request := newSignedLimitTestRequest(t, server.URL, reader)
+			finished := make(chan struct{})
+			var response *http.Response
+			var err error
+			go func() {
+				response, err = server.Client().Do(request)
+				close(finished)
+			}()
+			select {
+			case <-reading:
+			case <-time.After(time.Second):
+				t.Fatal("request did not reach the body reader")
+			}
+			require.Eventually(
+				t,
+				func() bool { return len(limits.slots) == 0 },
+				time.Second,
+				time.Millisecond,
+				"the server must release capacity while the client is still stalled",
+			)
+			// Let the client's upload goroutine exit after observing the server-side timeout.
+			_ = writer.Close()
+			<-finished
+			// The shared write deadline may expire before a 408 can reach the client.
+			if err == nil {
+				require.Equal(t, http.StatusRequestTimeout, response.StatusCode)
+				require.Empty(t, response.Header.Get(signatureHeader))
+				_ = response.Body.Close()
+			}
+		})
+	}
+}
+
+func TestSignedRequestDeadlineCancelsUpstream(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			canceled := make(chan struct{})
+			upstream := httptest.NewServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/stall" {
+						<-r.Context().Done()
+						close(canceled)
+						return
+					}
+					_, _ = io.WriteString(w, "ok")
+				}),
+			)
+			t.Cleanup(upstream.Close)
+			upstreamURL, err := url.Parse(upstream.URL)
+			require.NoError(t, err)
+			limits := newSignedRequestLimiter()
+			limits.timeout = 150 * time.Millisecond
+			handler := signedLimitTestHandler(httputil.NewSingleHostReverseProxy(upstreamURL))
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			response, err := server.Client().
+				Do(newSignedLimitTestRequest(t, server.URL+"/stall", nil))
+			if err == nil {
+				require.NotEqual(t, http.StatusOK, response.StatusCode)
+				_ = response.Body.Close()
+			}
+			select {
+			case <-canceled:
+			case <-time.After(time.Second):
+				t.Fatal("the signed request deadline did not cancel the upstream request")
+			}
+			require.Eventually(
+				t,
+				func() bool { return len(limits.slots) == 0 },
+				time.Second,
+				time.Millisecond,
+			)
+			response, err = server.Client().
+				Do(newSignedLimitTestRequest(t, server.URL+"/healthy", nil))
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.NotEmpty(t, response.Header.Get(signatureHeader))
+			_ = response.Body.Close()
+		})
+	}
+}
+
+func TestSignedRequestDeadlinesDoNotAffectNextRequest(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			limits := newSignedRequestLimiter()
+			limits.timeout = 150 * time.Millisecond
+			handler := signedLimitTestHandler(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get(signNonceHeader) == "" {
+						time.Sleep(2 * limits.timeout)
+					}
+					_, _ = io.WriteString(w, "ok")
+				}),
+			)
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			for i := range 2 {
+				request := newSignedLimitTestRequest(t, server.URL, strings.NewReader("complete"))
+				reused := make(chan bool, 1)
+				if i == 1 {
+					request.Header.Del(signNonceHeader)
+					request = request.WithContext(
+						httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+							GotConn: func(info httptrace.GotConnInfo) { reused <- info.Reused },
+						}),
+					)
+				}
+				response, err := server.Client().Do(request)
+				require.NoError(t, err)
+				body, err := io.ReadAll(response.Body)
+				_ = response.Body.Close()
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, response.StatusCode)
+				require.Equal(t, "ok", string(body))
+				if i == 0 {
+					require.NotEmpty(t, response.Header.Get(signatureHeader))
+				} else {
+					require.True(t, <-reused, "exercise the same connection after a signed request")
+				}
+			}
+		})
+	}
+}
+
+func TestUnsignedStreamingBypassesSignedRequestDeadlines(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", useHTTP2), func(t *testing.T) {
+			limits := newSignedRequestLimiter()
+			limits.timeout = 50 * time.Millisecond
+			limits.slots = make(chan struct{}, 1)
+			limits.slots <- struct{}{}
+			handler := signedLimitTestHandler(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, hasDeadline := r.Context().Deadline()
+					if hasDeadline {
+						t.Error("unsigned requests must not inherit the signed request deadline")
+					}
+					_, _ = io.WriteString(w, "first\n")
+					w.(http.Flusher).Flush()
+					time.Sleep(2 * limits.timeout)
+					_, _ = io.WriteString(w, "last\n")
+				}),
+			)
+			server := newSignedLimitTestServer(t, limits, useHTTP2, handler)
+			response, err := server.Client().Get(server.URL)
+			require.NoError(t, err)
+			body, err := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			require.NoError(t, err)
+			require.Equal(t, "first\nlast\n", string(body))
+			require.Equal(t, http.StatusOK, response.StatusCode)
+		})
+	}
+}
+
+func TestSignedResponseDeadlineReleasesBlockedHTTP2Writer(t *testing.T) {
+	limits := newSignedRequestLimiter()
+	limits.timeout = 250 * time.Millisecond
+	wroteResponse := make(chan struct{})
+	handler := signedLimitTestHandler(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 64<<10))
+			close(wroteResponse)
+		}),
+	)
+	server := newSignedLimitTestServer(t, limits, true, handler)
+	conn, err := tls.Dial("tcp", server.Listener.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true, // The server uses a test certificate.
+		NextProtos:         []string{"h2"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+	_, err = io.WriteString(conn, http2.ClientPreface)
+	require.NoError(t, err)
+	frames := http2.NewFramer(conn, conn)
+	require.NoError(
+		t,
+		frames.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0}),
+	)
+	var headers bytes.Buffer
+	encoder := hpack.NewEncoder(&headers)
+	for _, field := range []hpack.HeaderField{
+		{Name: ":method", Value: http.MethodGet},
+		{Name: ":scheme", Value: "https"},
+		{Name: ":authority", Value: server.Listener.Addr().String()},
+		{Name: ":path", Value: "/"},
+		{Name: strings.ToLower(signNonceHeader), Value: strings.Repeat("ab", nonceNumDigits/2)},
+	} {
+		require.NoError(t, encoder.WriteField(field))
+	}
+	require.NoError(t, frames.WriteHeaders(http2.HeadersFrameParam{
+		StreamID: 1, BlockFragment: headers.Bytes(), EndHeaders: true, EndStream: true,
+	}))
+	select {
+	case <-wroteResponse:
+	case <-time.After(time.Second):
+		t.Fatal("request did not reach the application")
+	}
+	require.Len(t, limits.slots, 1, "retain capacity while the client cannot receive the body")
+	require.Eventually(
+		t,
+		func() bool { return len(limits.slots) == 0 },
+		2*time.Second,
+		time.Millisecond,
+	)
+}
+
+type signedLimitRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (r *signedLimitRecorder) SetWriteDeadline(time.Time) error { return nil }
+
+func newSignedLimitTestServer(
+	t *testing.T, limits *signedRequestLimiter, useHTTP2 bool, handler http.Handler,
+) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(limits.wrap(handler))
+	server.EnableHTTP2 = useHTTP2
+	server.StartTLS()
+	server.Client().Timeout = 3 * time.Second
+	t.Cleanup(server.Close)
+	return server
+}
+
+func newSignedLimitTestRequest(t *testing.T, endpoint string, body io.Reader) *http.Request {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodPost, endpoint, body)
+	require.NoError(t, err)
+	request.Header.Set(signNonceHeader, strings.Repeat("ab", nonceNumDigits/2))
+	return request
+}
+
+func signedLimitTestHandler(next http.Handler) http.Handler {
+	attestation := &AttestationData{}
+	attestation.SetResponseSigningKey(ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
+	return signResponses(attestation, next)
 }
 
 // genesisInfoOf is the genesis cache NewMigrator built for m.

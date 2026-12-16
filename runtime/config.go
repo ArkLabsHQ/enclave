@@ -26,11 +26,12 @@ const (
 	envOverrideAllowList    = "ENCLAVE_OVERRIDE_ALLOWLIST"
 
 	// Security and migration.
-	envDev                   = "ENCLAVE_DEV"
-	envInsecureVerifySkipped = "ENCLAVE_INSECURE_VERIFY_SKIPPED"
-	envVerifyClockSource     = "ENCLAVE_VERIFY_CLOCK_SOURCE"
-	envMigrationCooldown     = "ENCLAVE_MIGRATION_COOLDOWN"
-	envMigrationReadTTL      = "ENCLAVE_MIGRATION_READ_TTL"
+	envDev                           = "ENCLAVE_DEV"
+	envInsecureVerifySkipped         = "ENCLAVE_INSECURE_VERIFY_SKIPPED"
+	envVerifyClockSource             = "ENCLAVE_VERIFY_CLOCK_SOURCE"
+	envMigrationCooldown             = "ENCLAVE_MIGRATION_COOLDOWN"
+	envMigrationReadTTL              = "ENCLAVE_MIGRATION_READ_TTL"
+	envMigrationGraphRefreshInterval = "ENCLAVE_MIGRATION_GRAPH_REFRESH_INTERVAL"
 
 	// Networking and telemetry.
 	envFQDN             = "ENCLAVE_FQDN"
@@ -155,22 +156,23 @@ type Config struct {
 	ViproxyInAddr    string
 	ViproxyOutAddr   string
 
-	KMSLocked             bool
-	InsecureVerifySkipped bool
-	VerifyClockSource     bool
-	SnapshotRetention     time.Duration // Object Lock on snapshot/<pcr0>, not the intent's
-	IntentRetention       time.Duration
-	IntentWriteTimeout    time.Duration
-	MigrationCooldown     time.Duration
-	MigrationReadTTL      time.Duration
-	ClockSyncInterval     time.Duration
-	LogShipInterval       time.Duration
-	LogRetentionDays      int32
-	ExportTraces          bool // Logs always ship; traces and metrics only when enabled.
-	ExportMetrics         bool
-	OtelEndpointEnv       string // Required child variable for the OTLP base URL.
-	OtelTokenEnv          string // Required child variable for the bearer token.
-	InstanceID            string
+	KMSLocked                     bool
+	InsecureVerifySkipped         bool
+	VerifyClockSource             bool
+	SnapshotRetention             time.Duration // Object Lock on snapshot/<pcr0>, not the intent's
+	IntentRetention               time.Duration
+	IntentWriteTimeout            time.Duration
+	MigrationCooldown             time.Duration
+	MigrationReadTTL              time.Duration
+	MigrationGraphRefreshInterval time.Duration
+	ClockSyncInterval             time.Duration
+	LogShipInterval               time.Duration
+	LogRetentionDays              int32
+	ExportTraces                  bool // Logs always ship; traces and metrics only when enabled.
+	ExportMetrics                 bool
+	OtelEndpointEnv               string // Required child variable for the OTLP base URL.
+	OtelTokenEnv                  string // Required child variable for the bearer token.
+	InstanceID                    string
 
 	OverrideAllowList map[string]bool
 	ChildEnv          map[string]string
@@ -270,7 +272,17 @@ func LoadConfig() (*Config, error) {
 
 		cfg.MigrationCooldown = d
 	}
-	if cfg.MigrationReadTTL, err = takeMigrationReadTTL(); err != nil {
+	if cfg.MigrationReadTTL, err = takeBoundedDuration(
+		envMigrationReadTTL, migrationReadTTL, minMigrationReadTTL, maxMigrationReadTTL,
+	); err != nil {
+		return nil, err
+	}
+	if cfg.MigrationGraphRefreshInterval, err = takeBoundedDuration(
+		envMigrationGraphRefreshInterval,
+		migrationGraphRefreshInterval,
+		minMigrationGraphRefreshInterval,
+		maxMigrationGraphRefreshInterval,
+	); err != nil {
 		return nil, err
 	}
 
@@ -490,11 +502,24 @@ func (c *Config) ApplySSMOverlay(ctx context.Context, ssm SSM) error {
 		case envOtelTokenEnv:
 			c.OtelTokenEnv = p.Value
 		case envMigrationReadTTL:
-			ttl, err := parseMigrationReadTTL(p.Value)
+			ttl, err := parseBoundedDuration(
+				envMigrationReadTTL, p.Value, minMigrationReadTTL, maxMigrationReadTTL,
+			)
 			if err != nil {
 				return err
 			}
 			c.MigrationReadTTL = ttl
+		case envMigrationGraphRefreshInterval:
+			interval, err := parseBoundedDuration(
+				envMigrationGraphRefreshInterval,
+				p.Value,
+				minMigrationGraphRefreshInterval,
+				maxMigrationGraphRefreshInterval,
+			)
+			if err != nil {
+				return err
+			}
+			c.MigrationGraphRefreshInterval = interval
 		// key is not an overridable env var, check if overriding is allowed by the app
 		default:
 			if _, allowed := c.OverrideAllowList[key]; !allowed {
@@ -641,33 +666,39 @@ func logRetentionDays() int32 {
 	return int32(days)
 }
 
-// takeMigrationReadTTL reads ENCLAVE_MIGRATION_READ_TTL; zero would disable caching.
-func takeMigrationReadTTL() (time.Duration, error) {
-	value := takeEnv(envMigrationReadTTL)
+// takeBoundedDuration reads envKey, returning fallback when unset and clamping within [floor, ceiling].
+func takeBoundedDuration(
+	envKey string,
+	fallback, floor, ceiling time.Duration,
+) (time.Duration, error) {
+	value := takeEnv(envKey)
 	if value == "" {
-		return migrationReadTTL, nil
+		return fallback, nil
 	}
-	return parseMigrationReadTTL(value)
+	return parseBoundedDuration(envKey, value, floor, ceiling)
 }
 
-// parseMigrationReadTTL bounds a read TTL from the image or the SSM overlay, holding it between the minimum and maximum.
-func parseMigrationReadTTL(value string) (time.Duration, error) {
-	ttl, err := time.ParseDuration(value)
+// parseBoundedDuration parses a positive duration and clamps it within [floor, ceiling].
+func parseBoundedDuration(
+	envKey, value string,
+	floor, ceiling time.Duration,
+) (time.Duration, error) {
+	d, err := time.ParseDuration(value)
 	switch {
 	case err != nil:
-		return 0, fmt.Errorf("invalid %s %q: %w", envMigrationReadTTL, value, err)
-	case ttl <= 0:
-		return 0, fmt.Errorf("%s must be positive", envMigrationReadTTL)
-	case ttl < minMigrationReadTTL:
-		slog.Warn("raising migration read TTL",
-			"env", envMigrationReadTTL, "value", value, "floor", minMigrationReadTTL)
-		return minMigrationReadTTL, nil
-	case ttl > maxMigrationReadTTL:
-		slog.Warn("capping migration read TTL",
-			"env", envMigrationReadTTL, "value", value, "cap", maxMigrationReadTTL)
-		return maxMigrationReadTTL, nil
+		return 0, fmt.Errorf("invalid %s %q: %w", envKey, value, err)
+	case d <= 0:
+		return 0, fmt.Errorf("%s must be positive", envKey)
+	case d < floor:
+		slog.Warn("raising duration to floor",
+			"env", envKey, "value", value, "floor", floor)
+		return floor, nil
+	case d > ceiling:
+		slog.Warn("capping duration to ceiling",
+			"env", envKey, "value", value, "cap", ceiling)
+		return ceiling, nil
 	}
-	return ttl, nil
+	return d, nil
 }
 
 // warnUnrecognizedEnclaveEnv logs every ENCLAVE_* variable left in the

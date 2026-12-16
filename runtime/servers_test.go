@@ -89,6 +89,8 @@ func (m *migrationControlMigrator) MigrationGeneration(
 	return nil, nil
 }
 
+func (m *migrationControlMigrator) RefreshMigrationGraph(context.Context) error { return nil }
+
 func TestServersStartReturnsBindErrors(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -1047,7 +1049,8 @@ func TestRuntimeSpans(t *testing.T) {
 		require.Equal(t, proxy.SpanContext().TraceID(), upstream.SpanContext().TraceID())
 		require.Equal(t, proxy.SpanContext().SpanID(), upstream.Parent().SpanID())
 
-		require.Equal(t,
+		require.Equal(
+			t,
 			"00-"+upstream.SpanContext().TraceID().String()+"-"+
 				upstream.SpanContext().SpanID().String()+"-01",
 			received.Get("Traceparent"),
@@ -1565,16 +1568,26 @@ func requireSigned(
 func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	ctx := context.Background()
 	fx := newMigrationIntentFixture(t)
-	ancestor := strings.Repeat("12", 48)
+	s3c := &countingS3{S3API: fx.s3}
+	fx.log.s3 = s3c
+	fx.log.bucket = stateOriginTestMigrationIntentBucket()
+
 	_, err := fx.log.Request(ctx, fx.source, strings.Repeat("cd", 48))
 	require.NoError(t, err)
 	own := fx.s3.objects[migrationIntentObjectKey(fx.source, 1)][0]
-	ancestorRecord := fx.object(t, 1, migrationIntentRequested, fx.source,
-		fx.log.bucket, mustDecodeHex(t, ancestor))
-	ancestorPublished := time.Now().Add(-time.Hour).UTC()
-	fx.s3.putRawObjectAt(migrationIntentObjectKey(ancestor, 1), ancestorRecord, ancestorPublished)
+
+	ancestor := strings.Repeat("12", 48)
+	ancestorBytes := mustDecodeHex(t, ancestor)
+	ancestorFinPublished := time.Now().Add(-time.Hour).UTC()
+	seedHandoff(t, fx.s3, fx.signer, ancestorBytes,
+		testGenerationSnapshot(fx.pcr0, ancestorBytes, "ancestor-key"), ancestorFinPublished)
+	ancestorReqObj := fx.s3.objects[migrationIntentObjectKey(ancestor, 1)][0]
+	ancestorFinObj := fx.s3.objects[migrationIntentObjectKey(ancestor, 2)][0]
 
 	kms := newFakeKMS()
+	kms.keyStates = map[string]*kmstypes.KeyMetadata{
+		"ancestor-key": {KeyState: kmstypes.KeyStateEnabled},
+	}
 	m := &migrator{
 		cfg: fx.log.cfg, intent: fx.log, pcr0: fx.source, bucket: fx.log.bucket,
 		kmsAPI:      kms,
@@ -1586,6 +1599,19 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	s := &servers{cfg: testCfg, rm: http.NewServeMux(), rt: NewRuntimeState(), attData: attData}
 	require.NoError(t, s.ConfigureEnclaveInfoHandler(m))
 	nonce := strings.Repeat("ef", nonceNumDigits/2)
+
+	t.Run("503 before boot walk without touching S3", func(t *testing.T) {
+		readsBefore := s3c.reads.Load()
+		req := httptest.NewRequest(http.MethodGet, "/enclave/v1/migration", nil)
+		rr := httptest.NewRecorder()
+		s.rm.ServeHTTP(rr, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rr.Code)
+		require.Equal(t, readsBefore, s3c.reads.Load())
+	})
+
+	m.SetSnapshot(Snapshot{genesisPCR0: ancestor})
+	require.NoError(t, m.RefreshMigrationGraph(ctx))
 
 	// Without a PCR0 the enclave serves its own log: each object as stored, with
 	// the time S3 published it.
@@ -1608,7 +1634,7 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 		}, got)
 	})
 
-	// Any generation's log is served by its PCR0, so a verifier can walk the lineage.
+	// Allowlisted ancestor logs are served by PCR0, so a verifier can walk the lineage.
 	t.Run("another generation's log by its PCR0", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/enclave/v1/migration?pcr0="+ancestor, nil)
 		req.Header.Set(signNonceHeader, nonce)
@@ -1622,12 +1648,19 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 		)
 		var got MigrationGeneration
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
-		require.Equal(t, MigrationGeneration{
-			PCR0: ancestor,
-			Records: []migration.Record{
-				{PublishedAt: ancestorPublished, Object: ancestorRecord},
-			},
-		}, got)
+		require.Equal(t, ancestor, got.PCR0)
+		require.Len(t, got.Records, 2)
+		if got.Records[0].PublishedAt.After(got.Records[1].PublishedAt) {
+			got.Records[0], got.Records[1] = got.Records[1], got.Records[0]
+		}
+		require.Equal(t, migration.Record{
+			PublishedAt: ancestorReqObj.lastModified, Object: ancestorReqObj.body,
+		}, got.Records[0])
+		require.Equal(t, ancestorFinObj.lastModified, got.Records[1].PublishedAt)
+		require.Equal(t, json.RawMessage(ancestorFinObj.body), got.Records[1].Object)
+		require.NotNil(t, got.Records[1].Key)
+		require.Equal(t, "ancestor-key", got.Records[1].Key.ID)
+		require.Equal(t, keyStateExists, got.Records[1].Key.State)
 	})
 
 	t.Run("an uppercase PCR0 is lowercased", func(t *testing.T) {
@@ -1644,26 +1677,76 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 		)
 		var got MigrationGeneration
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
-		require.Equal(t, MigrationGeneration{
-			PCR0: ancestor,
-			Records: []migration.Record{
-				{PublishedAt: ancestorPublished, Object: ancestorRecord},
-			},
-		}, got)
+		require.Equal(t, ancestor, got.PCR0)
+		require.Len(t, got.Records, 2)
+	})
+
+	t.Run("unknown PCR0 returns 404 without touching S3", func(t *testing.T) {
+		unknownPCR0 := strings.Repeat("ff", 48)
+		readsBefore := s3c.reads.Load()
+
+		for _, signed := range []bool{false, true} {
+			req := httptest.NewRequest(
+				http.MethodGet, "/enclave/v1/migration?pcr0="+unknownPCR0, nil,
+			)
+			if signed {
+				req.Header.Set(signNonceHeader, nonce)
+			}
+			rr := httptest.NewRecorder()
+			s.rm.ServeHTTP(rr, req)
+
+			require.Equal(t, http.StatusNotFound, rr.Code)
+			if signed {
+				requireSigned(
+					t, key, rr.Header(),
+					http.MethodGet, req.RequestURI, nonce, nil, rr.Code, rr.Body.Bytes(),
+				)
+			}
+		}
+		require.Equal(t, readsBefore, s3c.reads.Load())
+		m.generations.mu.Lock()
+		_, cached := m.generations.entries[unknownPCR0]
+		m.generations.mu.Unlock()
+		require.False(t, cached)
+	})
+
+	t.Run("zero-record allowlisted generation is cached", func(t *testing.T) {
+		deadEnd := strings.Repeat("34", 48)
+		(*m.generationAllowlist.Load())[deadEnd] = true
+
+		readsBefore := s3c.reads.Load()
+		rr1 := httptest.NewRecorder()
+		s.rm.ServeHTTP(rr1, httptest.NewRequest(
+			http.MethodGet, "/enclave/v1/migration?pcr0="+deadEnd, nil,
+		))
+		require.Equal(t, http.StatusOK, rr1.Code)
+		var got MigrationGeneration
+		require.NoError(t, json.Unmarshal(rr1.Body.Bytes(), &got))
+		require.Equal(t, MigrationGeneration{PCR0: deadEnd, Records: []migration.Record{}}, got)
+		readsAfterFirst := s3c.reads.Load()
+		require.Greater(t, readsAfterFirst, readsBefore)
+
+		rr2 := httptest.NewRecorder()
+		s.rm.ServeHTTP(rr2, httptest.NewRequest(
+			http.MethodGet, "/enclave/v1/migration?pcr0="+deadEnd, nil,
+		))
+		require.Equal(t, http.StatusOK, rr2.Code)
+		require.Equal(t, readsAfterFirst, s3c.reads.Load())
 	})
 
 	// A handoff names the key its snapshot hands off, with that key's latest
 	// state; the log is reused for migrationReadTTL.
 	t.Run("a handoff carries its key's state, cached", func(t *testing.T) {
 		targetPCR0 := strings.Repeat("56", 48)
+		(*m.generationAllowlist.Load())[targetPCR0] = true
 		targetKMSKeyID := "successor-key"
 		finalisationRecord := fx.finalised(t, 2,
 			fx.handoff(t, strings.Repeat("78", 48), targetKMSKeyID))
 		handoffPublished := time.Now().Add(-time.Minute).UTC()
 		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
 			finalisationRecord, handoffPublished)
-		kms.keyStates = map[string]*kmstypes.KeyMetadata{
-			targetKMSKeyID: {KeyState: kmstypes.KeyStatePendingDeletion},
+		kms.keyStates[targetKMSKeyID] = &kmstypes.KeyMetadata{
+			KeyState: kmstypes.KeyStatePendingDeletion,
 		}
 		serve := func(t *testing.T) MigrationGeneration {
 			t.Helper()
@@ -1700,6 +1783,7 @@ func TestEnclaveMigrationServesStoredRecords(t *testing.T) {
 	// An unknown key state is usually a failed read, not an answer.
 	t.Run("a log with an unknown key state is reused briefly", func(t *testing.T) {
 		targetPCR0 := strings.Repeat("9a", 48)
+		(*m.generationAllowlist.Load())[targetPCR0] = true
 		fx.s3.putRawObjectAt(migrationIntentObjectKey(targetPCR0, 2),
 			fx.finalised(t, 2, fx.handoff(t, strings.Repeat("bc", 48), "unreadable-key")),
 			time.Now().UTC())

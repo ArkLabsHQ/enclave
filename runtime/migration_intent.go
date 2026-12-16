@@ -43,6 +43,7 @@ var (
 	)
 	errMigrationCooldownActive         = errors.New("migration cooldown: active")
 	errMigrationIntentStoreUnavailable = errors.New("migration intent store: unavailable")
+	errMigrationGenerationNotFound     = errors.New("migration generation: not found")
 	errMigrationIntentSelfTarget       = errors.New(
 		"migration intent: target PCR0 is this enclave",
 	)
@@ -355,19 +356,7 @@ func (l *migrationIntentLog) scanIntents(
 		return intentState{}, 0, err
 	}
 
-	modifiedIntents := make([]migration.Intent, len(intents))
-	for i, intent := range intents {
-		modifiedIntents[i] = migration.Intent{
-			Sequence:    intent.Sequence,
-			Action:      intent.Action,
-			TargetPCR0:  intent.TargetPCR0,
-			PublishedAt: intent.PublishedAt,
-		}
-		if intent.FinalisedSnapshot != nil {
-			modifiedIntents[i].SnapshotRoot = intent.SnapshotRoot
-		}
-	}
-	resolved := migration.ResolveGeneration(modifiedIntents)
+	resolved := resolveIntents(intents)
 	var state intentState
 	if resolved.Current >= 0 {
 		state.current = intents[resolved.Current]
@@ -376,6 +365,33 @@ func (l *migrationIntentLog) scanIntents(
 		state.ambiguous = append(state.ambiguous, intents[i])
 	}
 	return state, resolved.HighestSequence, nil
+}
+
+// walkGenerationGraph walks every finalised handoff from genesisPCR0 and
+// returns the set of valid generation PCR0s.
+func (l *migrationIntentLog) walkGenerationGraph(
+	ctx context.Context, genesisPCR0 string,
+) (map[string]bool, error) {
+	genesis := strings.ToLower(genesisPCR0)
+	reached := map[string]bool{genesis: true}
+	queue := []string{genesis}
+	for len(queue) > 0 {
+		sourcePCR0 := queue[0]
+		queue = queue[1:]
+		intents, err := l.listIntents(ctx, sourcePCR0)
+		if err != nil {
+			return nil, err
+		}
+		for _, handoff := range resolveIntents(intents).Handoffs {
+			targetPCR0 := intents[handoff.Finalised].TargetPCR0
+			if reached[targetPCR0] {
+				continue
+			}
+			reached[targetPCR0] = true
+			queue = append(queue, targetPCR0)
+		}
+	}
+	return reached, nil
 }
 
 // listIntents returns every valid version of the log in S3 listing order.
@@ -623,4 +639,20 @@ func decodeMigrationIntentObject(body []byte) (migrationIntentObjectV1, error) {
 		return entry, fmt.Errorf("unexpected trailing JSON token %v", token)
 	}
 	return entry, nil
+}
+
+func resolveIntents(intents []*migrationIntent) migration.GenerationState {
+	migrationIntents := make([]migration.Intent, len(intents))
+	for i, intent := range intents {
+		migrationIntents[i] = migration.Intent{
+			Sequence:    intent.Sequence,
+			Action:      intent.Action,
+			TargetPCR0:  intent.TargetPCR0,
+			PublishedAt: intent.PublishedAt,
+		}
+		if intent.FinalisedSnapshot != nil {
+			migrationIntents[i].SnapshotRoot = intent.SnapshotRoot
+		}
+	}
+	return migration.ResolveGeneration(migrationIntents)
 }

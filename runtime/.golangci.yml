@@ -11,6 +11,13 @@ linters:
     paths:
       - nitriding
       - viproxy
+    rules:
+      - linters:
+          - staticcheck
+        text: "SA1019: .*golang.org/x/net/http2.Transport"
+      - linters:
+          - errcheck
+        source: "<-rt\\.ChildDone\\(\\)"
 
 formatters:
   enable:

@@ -412,7 +412,9 @@ func TestBootResumesAfterPeerGenesis(t *testing.T) {
 	} {
 		der, err := x509.MarshalPKCS8PrivateKey(key)
 		require.NoError(t, err)
-		internalKeys = append(internalKeys, der, key.D.FillBytes(make([]byte, 32)))
+		raw, err := key.Bytes()
+		require.NoError(t, err)
+		internalKeys = append(internalKeys, der, raw)
 	}
 	env := strings.Join(appEnv(*stateOriginTestConfig(), "token", second.secrets), "\n")
 	for _, key := range internalKeys {

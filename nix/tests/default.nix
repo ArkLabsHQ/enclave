@@ -576,7 +576,7 @@ let
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           Type = "simple";
-          ExecStart = "${testPebble}/bin/pebble-challtestsrv -dns01 127.0.0.1:8053 -management 127.0.0.1:8055 -http01= -https01= -tlsalpn01= -doh= -defaultIPv6=";
+          ExecStart = "${testPebble}/bin/pebble-challtestsrv -dnsserver 127.0.0.1:8053 -management 127.0.0.1:8055 -http01= -https01= -tlsalpn01= -doh= -defaultIPv6=";
           Restart = "on-failure";
         };
       };

@@ -97,7 +97,9 @@ func TestInternalDerivationVectors(t *testing.T) {
 				key, err := deriveACMEAccountKey(seed)
 				require.NoError(t, err)
 				require.Equal(t, elliptic.P256(), key.Curve)
-				require.Equal(t, tc.key, hex.EncodeToString(key.D.FillBytes(make([]byte, 32))))
+				raw, err := key.Bytes()
+				require.NoError(t, err)
+				require.Equal(t, tc.key, hex.EncodeToString(raw))
 				// Parsing must construct a usable signer, not just accept the integer.
 				digest := make([]byte, 32)
 				sig, err := ecdsa.SignASN1(rand.Reader, key, digest)

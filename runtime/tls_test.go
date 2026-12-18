@@ -277,11 +277,11 @@ func requireRegistrationSignedBy(t *testing.T, registration []byte, signer crypt
 	require.Equal(t, "ES256", protected.Alg)
 	require.Equal(t, "EC", protected.JWK.Kty)
 	require.Equal(t, "P-256", protected.JWK.Crv)
-	key := &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(decode(protected.JWK.X)),
-		Y:     new(big.Int).SetBytes(decode(protected.JWK.Y)),
-	}
+	point := append([]byte{4}, decode(protected.JWK.X)...)
+	key, err := ecdsa.ParseUncompressedPublicKey(
+		elliptic.P256(), append(point, decode(protected.JWK.Y)...),
+	)
+	require.NoError(t, err)
 	sig := decode(jws.Signature)
 	require.Len(t, sig, 64)
 	digest := sha256.Sum256([]byte(jws.Protected + "." + jws.Payload))

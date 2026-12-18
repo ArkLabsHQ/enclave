@@ -206,11 +206,11 @@ func TestVerifyIntentObject(t *testing.T) {
 		payload, err := EncodeUserData(userData)
 		require.NoError(t, err)
 		return ObjectV1{
-				Schema: IntentSchemaV1, Sequence: 1, Action: action, TargetPCR0: target,
-				Attestation: "attestation", FinalisedSnapshot: snapshot,
-			}, Attestation{
-				PCRs: pcrs, UserData: payload, Timestamp: attestedAt,
-			}
+			Schema: IntentSchemaV1, Sequence: 1, Action: action, TargetPCR0: target,
+			Attestation: "attestation", FinalisedSnapshot: snapshot,
+		}, Attestation{
+			PCRs: pcrs, UserData: payload, Timestamp: attestedAt,
+		}
 	}
 	attesting := func(attestation Attestation) VerifyAttestationFunc {
 		return func(string) (Attestation, error) { return attestation, nil }

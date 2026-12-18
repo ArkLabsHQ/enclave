@@ -48,7 +48,7 @@
           (forSystems enclaveSystems (
             { pkgs, system, ... }:
             {
-              runtime = pkgs.buildGoModule (finalAttrs: {
+              runtime = pkgs.buildGo126Module (finalAttrs: {
                 pname = "runtime";
                 inherit version;
 
@@ -63,7 +63,7 @@
                 };
                 modRoot = "runtime";
                 subPackages = [ "cmd/runtime" ];
-                vendorHash = "sha256-ihNEfSUllMjVadAEv1KMPULoVM3DbDmpizZCa5U4uL8=";
+                vendorHash = "sha256-qi3WFVDb4xknXh5RBF9AIt4krod6MRfEjATXtJlGFq4=";
                 env.CGO_ENABLED = "0";
                 buildFlags = [
                   "-trimpath"
@@ -85,7 +85,7 @@
             forSystems allSystems (
               { pkgs, system, ... }:
               {
-                cli = pkgs.buildGoModule (finalAttrs: {
+                cli = pkgs.buildGo126Module (finalAttrs: {
                   pname = "enclave-cli";
                   inherit version;
 
@@ -114,7 +114,7 @@
         {
           default = pkgs.mkShell {
             packages = [
-              pkgs.go
+              pkgs.go_1_26
               pkgs.gofumpt
               pkgs.golangci-lint
               pkgs.golangci-lint-langserver

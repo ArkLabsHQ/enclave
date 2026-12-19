@@ -503,7 +503,10 @@ let
         AWS_RESPONSE_CHECKSUM_VALIDATION = "when_required";
       };
 
-      networking.hosts."${nodes.green.networking.primaryIPAddress}" = [ "enclave.test" ];
+      # The database's test has no green node.
+      networking.hosts = lib.optionalAttrs (nodes ? green) {
+        "${nodes.green.networking.primaryIPAddress}" = [ "enclave.test" ];
+      };
       environment.etc."pebble/ca.crt".source = "${pebbleFixtures}/ca.crt";
       networking.firewall.allowedTCPPorts = [
         1338
@@ -653,6 +656,9 @@ in
         + builtins.readFile ./upgrade.py;
     };
   };
+
+  # Shared with database-enclave.nix.
+  inherit awsNode commonEifEnv;
 
   # Exposed as packages by flake.nix so the reusable eif-build workflow can resolve
   # them by name. They are already inputs to the eif-build check above, so listing

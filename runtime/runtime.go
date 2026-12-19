@@ -44,8 +44,77 @@ type RuntimeState interface {
 	ChildDone() <-chan error
 }
 
-func Run(ctx context.Context, cfg Config) (err error) {
-	// Run logs its own failure, before telemetry shuts down, so the record is
+// InProcessApp is an app that embeds the runtime instead of being its child.
+type InProcessApp struct {
+	// StartNetworking replaces the runtime's vsock tunnel to the host.
+	StartNetworking func(ctx context.Context, cfg Config) error
+	// Start runs the app once the enclave holds its state.
+	Start func(ctx context.Context, state EstablishedState) (RunningApp, error)
+}
+
+// EstablishedState is what the runtime hands an in-process app.
+type EstablishedState struct {
+	Secrets Secrets
+	S3      S3API
+	// LockedBucket is the Object Lock bucket named by the verified snapshot.
+	LockedBucket string
+}
+
+// RunningApp is a started in-process app. Wait returns once it has exited.
+type RunningApp interface {
+	Wait() error
+	Stop() error
+}
+
+// appLauncher is how Run and RunInProcess differ.
+type appLauncher struct {
+	check           func(cfg Config) error
+	startNetworking func(ctx context.Context, cfg Config) error
+	start           func(
+		ctx context.Context,
+		rt RuntimeState,
+		cfg Config,
+		otelToken string,
+		state EstablishedState,
+	) (appProcess, error)
+}
+
+// Run boots the enclave and runs the image's app binary as a child process.
+func Run(ctx context.Context, cfg Config) error {
+	return run(ctx, cfg, appLauncher{
+		check:           func(cfg Config) error { return checkAppBinary(cfg.appPath()) },
+		startNetworking: StartNetorking,
+		start: func(
+			_ context.Context,
+			rt RuntimeState,
+			cfg Config,
+			otelToken string,
+			state EstablishedState,
+		) (appProcess, error) {
+			return startApp(rt, cfg, otelToken, state.Secrets)
+		},
+	})
+}
+
+// RunInProcess boots the enclave like Run and runs app in this process.
+func RunInProcess(ctx context.Context, cfg Config, app InProcessApp) error {
+	return run(ctx, cfg, appLauncher{
+		check:           func(Config) error { return nil },
+		startNetworking: app.StartNetworking,
+		start: func(
+			ctx context.Context,
+			rt RuntimeState,
+			_ Config,
+			_ string,
+			state EstablishedState,
+		) (appProcess, error) {
+			return startInProcess(ctx, rt, app, state)
+		},
+	})
+}
+
+func run(ctx context.Context, cfg Config, launcher appLauncher) (err error) {
+	// run logs its own failure, before telemetry shuts down, so the record is
 	// exported rather than dropped.
 	shutdownTelemetry := func() {}
 	defer func() {
@@ -59,7 +128,7 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		return fmt.Errorf("invalid config: %w", err)
 	}
 
-	if err := checkAppBinary(cfg.appPath()); err != nil {
+	if err := launcher.check(cfg); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
 
@@ -68,7 +137,7 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		return fmt.Errorf("clock sync failed: %w", err)
 	}
 
-	if err := StartNetorking(ctx, cfg); err != nil {
+	if err := launcher.startNetworking(ctx, cfg); err != nil {
 		return fmt.Errorf("starting networking failed: %w", err)
 	}
 
@@ -232,7 +301,11 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	}
 	rt.SetTLSCertCallback(withDefaultSNI(cfg.FQDN, tlsCertCb))
 
-	app, err := startApp(rt, cfg, otelToken, result.secrets)
+	app, err := launcher.start(ctx, rt, cfg, otelToken, EstablishedState{
+		Secrets:      result.secrets,
+		S3:           aws.S3,
+		LockedBucket: result.migrationIntentBucketName,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to start upstream app: %w", err)
 	}
@@ -294,6 +367,22 @@ func startApp(
 		return nil, err
 	}
 	return app, nil
+}
+
+func startInProcess(
+	ctx context.Context,
+	rt RuntimeState,
+	app InProcessApp,
+	state EstablishedState,
+) (appProcess, error) {
+	running, err := app.Start(ctx, state)
+	if err != nil {
+		return nil, err
+	}
+	rt.NotifyChildStart()
+	rt.NotifyReady()
+	go func() { rt.NotifyChildExit(running.Wait()) }()
+	return running, nil
 }
 
 // checkAppBinary fails unless path is a file the runtime can exec.

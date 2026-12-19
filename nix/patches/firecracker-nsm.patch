@@ -1,0 +1,980 @@
+diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+index 8ee92bb..b61132e 100644
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -23,6 +23,7 @@ bitcode = { version = "0.6.9", features = ["serde"] }
+ bitflags = "2.10.0"
+ bitvec = { version = "1.0.1", features = ["atomic", "serde"] }
+ byteorder = "1.5.0"
++ciborium = "0.2.2"
+ crc64 = "2.0.0"
+ derive_more = { version = "2.1.1", default-features = false, features = [
+   "from",
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index a26404a..95fc429 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -34,6 +34,7 @@ use crate::devices::virtio::block::device::Block;
+ use crate::devices::virtio::device::VirtioDevice;
+ use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
+ use crate::devices::virtio::net::Net;
++use crate::devices::virtio::nsm::Nsm;
+ use crate::devices::virtio::pmem::device::Pmem;
+ use crate::devices::virtio::rng::Entropy;
+ use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
+@@ -267,6 +268,10 @@ pub fn build_microvm_for_boot(
+         )?;
+     }
+ 
++    if let Some(nsm) = vm_resources.nsm.get() {
++        attach_nsm_device(&mut device_manager, &vm, &mut boot_cmdline, nsm, event_manager)?;
++    }
++
+     // Attach virtio-mem device if configured
+     if let Some(memory_hotplug) = &vm_resources.memory_hotplug {
+         attach_virtio_mem_device(
+@@ -614,6 +619,19 @@ fn attach_entropy_device(
+     device_manager.attach_virtio_device(vm, id, entropy_device.clone(), cmdline, false)
+ }
+ 
++fn attach_nsm_device(
++    device_manager: &mut DeviceManager,
++    vm: &Arc<Vm>,
++    cmdline: &mut LoaderKernelCmdline,
++    nsm_device: &Arc<Mutex<Nsm>>,
++    event_manager: &mut EventManager,
++) -> Result<(), AttachDeviceError> {
++    let id = nsm_device.lock().expect("Poisoned lock").id().to_string();
++
++    event_manager.add_subscriber(nsm_device.clone());
++    device_manager.attach_virtio_device(vm, id, nsm_device.clone(), cmdline, false)
++}
++
+ fn allocate_virtio_mem_address(
+     vm: &Vm,
+     total_size_mib: usize,
+diff --git a/src/vmm/src/device_manager/pci_mngr.rs b/src/vmm/src/device_manager/pci_mngr.rs
+index c77011e..bb64f5c 100644
+--- a/src/vmm/src/device_manager/pci_mngr.rs
++++ b/src/vmm/src/device_manager/pci_mngr.rs
+@@ -405,6 +405,7 @@ impl<'a> Persist<'a> for PciDevices {
+                         transport_state,
+                     });
+                 }
++                VirtioDeviceType::Nsm => {}
+                 VirtioDeviceType::Mem => {
+                     let mem_dev = locked_virtio_dev
+                         .as_mut_any()
+diff --git a/src/vmm/src/device_manager/persist.rs b/src/vmm/src/device_manager/persist.rs
+index 80004fa..4308353 100644
+--- a/src/vmm/src/device_manager/persist.rs
++++ b/src/vmm/src/device_manager/persist.rs
+@@ -331,6 +331,7 @@ impl<'a> Persist<'a> for MMIODeviceManager {
+                         device_info,
+                     })
+                 }
++                VirtioDeviceType::Nsm => {}
+                 VirtioDeviceType::Mem => {
+                     let mem = locked_device
+                         .as_mut_any()
+diff --git a/src/vmm/src/devices/virtio/device.rs b/src/vmm/src/devices/virtio/device.rs
+index 72cdbe0..b4355f5 100644
+--- a/src/vmm/src/devices/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/device.rs
+@@ -67,6 +67,8 @@ pub enum VirtioDeviceType {
+     Vsock = virtio_ids::VIRTIO_ID_VSOCK as u8,
+     Mem = virtio_ids::VIRTIO_ID_MEM as u8,
+     Pmem = virtio_ids::VIRTIO_ID_PMEM as u8,
++    // VIRTIO_ID_NSM, which the generated bindings predate.
++    Nsm = 33,
+ }
+ 
+ /// Trait for virtio devices to be driven by a virtio transport.
+diff --git a/src/vmm/src/devices/virtio/mod.rs b/src/vmm/src/devices/virtio/mod.rs
+index b17db5b..0a5689d 100644
+--- a/src/vmm/src/devices/virtio/mod.rs
++++ b/src/vmm/src/devices/virtio/mod.rs
+@@ -20,6 +20,7 @@ mod iov_deque;
+ pub mod iovec;
+ pub mod mem;
+ pub mod net;
++pub mod nsm;
+ pub mod persist;
+ pub mod pmem;
+ pub mod queue;
+diff --git a/src/vmm/src/devices/virtio/nsm/device.rs b/src/vmm/src/devices/virtio/nsm/device.rs
+new file mode 100644
+index 0000000..de1801d
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/nsm/device.rs
+@@ -0,0 +1,541 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++//! A software Nitro Secure Module.
++//!
++//! Emulates the virtio-nsm device a Nitro enclave expects, the way QEMU's
++//! `nitro-enclave` machine does: PCR state and the request protocol are real,
++//! the attestation document is well-formed but unsigned.
++
++use std::io;
++use std::ops::Deref;
++use std::sync::Arc;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use aws_lc_rs::{digest, rand};
++use ciborium::Value;
++use vm_memory::{Bytes, GuestMemoryError};
++use vmm_sys_util::eventfd::EventFd;
++
++use super::{NSM_NUM_QUEUES, NSM_QUEUE};
++use crate::devices::DeviceError;
++use crate::devices::virtio::ActivateError;
++use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
++use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
++use crate::devices::virtio::queue::{
++    DescriptorChain, FIRECRACKER_MAX_QUEUE_SIZE, InvalidAvailIdx, Queue,
++};
++use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
++use crate::impl_device_type;
++use crate::logger::{error, warn};
++use crate::vstate::memory::GuestMemoryMmap;
++
++pub const NSM_DEV_ID: &str = "nsm";
++
++pub const MAX_PCRS: usize = 32;
++pub const PCR_LEN: usize = 48;
++/// PCRs the Nitro hypervisor locks before the enclave boots.
++const RESERVED_PCRS: usize = 16;
++
++/// Limits of the guest driver's message buffers.
++const REQUEST_MAX_SIZE: usize = 0x1000;
++const RANDOM_LEN: usize = 256;
++const EXTEND_MAX_SIZE: usize = 512;
++/// Verifiers reject attestation inputs longer than this.
++const ATTESTATION_FIELD_MAX: usize = 1024;
++
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum NsmError {
++    /// Error while handling an Event file descriptor: {0}
++    EventFd(#[from] io::Error),
++    /// Bad guest memory buffer: {0}
++    GuestMemory(#[from] GuestMemoryError),
++}
++
++#[derive(Debug)]
++pub struct Nsm {
++    // VirtIO fields
++    avail_features: u64,
++    acked_features: u64,
++    activate_event: EventFd,
++
++    // Transport fields
++    device_state: DeviceState,
++    pub(crate) queues: Vec<Queue>,
++    queue_events: Vec<EventFd>,
++
++    // Device specific fields
++    module_id: String,
++    pcrs: [[u8; PCR_LEN]; MAX_PCRS],
++    locked: [bool; MAX_PCRS],
++}
++
++impl Nsm {
++    /// `pcrs` holds the boot measurements. PCRs 0-15 start locked, as on Nitro.
++    pub fn new(module_id: String, pcrs: [[u8; PCR_LEN]; MAX_PCRS]) -> Result<Self, NsmError> {
++        let activate_event = EventFd::new(libc::EFD_NONBLOCK)?;
++        let queue_events = (0..NSM_NUM_QUEUES)
++            .map(|_| EventFd::new(libc::EFD_NONBLOCK))
++            .collect::<Result<Vec<EventFd>, io::Error>>()?;
++        let mut locked = [false; MAX_PCRS];
++        locked[..RESERVED_PCRS].fill(true);
++
++        Ok(Self {
++            avail_features: 1 << VIRTIO_F_VERSION_1,
++            acked_features: 0u64,
++            activate_event,
++            device_state: DeviceState::Inactive,
++            queues: vec![Queue::new(FIRECRACKER_MAX_QUEUE_SIZE); NSM_NUM_QUEUES],
++            queue_events,
++            module_id,
++            pcrs,
++            locked,
++        })
++    }
++
++    fn signal_used_queue(&self) -> Result<(), DeviceError> {
++        self.interrupt_trigger()
++            .trigger(VirtioInterruptType::Queue(NSM_QUEUE.try_into().unwrap()))
++            .map_err(DeviceError::FailedSignalingIrq)
++    }
++
++    /// Answers one request. Protocol errors go back to the guest as NSM errors.
++    fn respond(&mut self, request: &[u8]) -> Value {
++        if request.len() > REQUEST_MAX_SIZE {
++            return error("InputTooLarge");
++        }
++        let Ok(value) = ciborium::de::from_reader::<Value, _>(request) else {
++            return error("InvalidOperation");
++        };
++        // A request is either a bare command name or a single-entry map of
++        // name to arguments.
++        let (name, args) = match &value {
++            Value::Text(name) => (name.as_str(), None),
++            Value::Map(entries) if entries.len() == 1 => match &entries[0] {
++                (Value::Text(name), args) => (name.as_str(), Some(args)),
++                _ => return error("InvalidOperation"),
++            },
++            _ => return error("InvalidOperation"),
++        };
++        match (name, args) {
++            ("GetRandom", _) => get_random(),
++            ("DescribeNSM", _) => self.describe_nsm(),
++            ("DescribePCR", Some(args)) => self.describe_pcr(args),
++            ("ExtendPCR", Some(args)) => self.extend_pcr(args),
++            ("LockPCR", Some(args)) => self.lock_pcr(args),
++            ("LockPCRs", Some(args)) => self.lock_pcrs(args),
++            ("Attestation", Some(args)) => self.attestation(args),
++            _ => error("InvalidOperation"),
++        }
++    }
++
++    fn describe_nsm(&self) -> Value {
++        let locked = (0..MAX_PCRS)
++            .filter(|&index| self.locked[index])
++            .map(|index| Value::from(index as u64))
++            .collect();
++        map(vec![(
++            "DescribeNSM",
++            map(vec![
++                ("version_major", Value::from(1u64)),
++                ("version_minor", Value::from(0u64)),
++                ("version_patch", Value::from(0u64)),
++                ("module_id", Value::Text(self.module_id.clone())),
++                ("max_pcrs", Value::from(MAX_PCRS as u64)),
++                ("locked_pcrs", Value::Array(locked)),
++                ("digest", Value::Text("SHA384".to_string())),
++            ]),
++        )])
++    }
++
++    fn describe_pcr(&self, args: &Value) -> Value {
++        let Some(index) = index_arg(args, "index") else {
++            return error("InvalidArgument");
++        };
++        if index >= MAX_PCRS {
++            return error("InvalidIndex");
++        }
++        map(vec![(
++            "DescribePCR",
++            map(vec![
++                ("lock", Value::Bool(self.locked[index])),
++                ("data", Value::Bytes(self.pcrs[index].to_vec())),
++            ]),
++        )])
++    }
++
++    fn extend_pcr(&mut self, args: &Value) -> Value {
++        let Some(index) = index_arg(args, "index") else {
++            return error("InvalidArgument");
++        };
++        let Ok(Some(data)) = bytes_arg(args, "data") else {
++            return error("InvalidArgument");
++        };
++        if index >= MAX_PCRS {
++            return error("InvalidIndex");
++        }
++        if self.locked[index] {
++            return error("ReadOnlyIndex");
++        }
++        if data.len() > EXTEND_MAX_SIZE {
++            return error("InvalidArgument");
++        }
++        let mut context = digest::Context::new(&digest::SHA384);
++        context.update(&self.pcrs[index]);
++        context.update(&data);
++        self.pcrs[index].copy_from_slice(context.finish().as_ref());
++        map(vec![(
++            "ExtendPCR",
++            map(vec![("data", Value::Bytes(self.pcrs[index].to_vec()))]),
++        )])
++    }
++
++    fn lock_pcr(&mut self, args: &Value) -> Value {
++        let Some(index) = index_arg(args, "index") else {
++            return error("InvalidArgument");
++        };
++        if index >= MAX_PCRS {
++            return error("InvalidIndex");
++        }
++        if self.locked[index] {
++            return error("ReadOnlyIndex");
++        }
++        self.locked[index] = true;
++        Value::Text("LockPCR".to_string())
++    }
++
++    fn lock_pcrs(&mut self, args: &Value) -> Value {
++        let Some(range) = index_arg(args, "range") else {
++            return error("InvalidArgument");
++        };
++        if range > MAX_PCRS {
++            return error("InvalidIndex");
++        }
++        self.locked[..range].fill(true);
++        Value::Text("LockPCRs".to_string())
++    }
++
++    fn attestation(&self, args: &Value) -> Value {
++        let mut fields = Vec::with_capacity(3);
++        for key in ["user_data", "nonce", "public_key"] {
++            match bytes_arg(args, key) {
++                Ok(Some(data)) if data.len() > ATTESTATION_FIELD_MAX => {
++                    return error("InvalidArgument");
++                }
++                Ok(field) => fields.push(field),
++                Err(()) => return error("InvalidArgument"),
++            }
++        }
++        let public_key = fields.pop().unwrap();
++        let nonce = fields.pop().unwrap();
++        let user_data = fields.pop().unwrap();
++        let document = self.attestation_document(user_data, nonce, public_key);
++        map(vec![(
++            "Attestation",
++            map(vec![("document", Value::Bytes(document))]),
++        )])
++    }
++
++    /// A COSE_Sign1 attestation document in the Nitro layout, with the locked
++    /// PCRs and the caller's fields. It carries placeholder certificates and a
++    /// zero signature, so only verifiers that skip signature checks accept it.
++    fn attestation_document(
++        &self,
++        user_data: Option<Vec<u8>>,
++        nonce: Option<Vec<u8>>,
++        public_key: Option<Vec<u8>>,
++    ) -> Vec<u8> {
++        let timestamp = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .ok()
++            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
++            .unwrap_or(1);
++        let pcrs = (0..MAX_PCRS)
++            .filter(|&index| self.locked[index])
++            .map(|index| {
++                (
++                    Value::from(index as u64),
++                    Value::Bytes(self.pcrs[index].to_vec()),
++                )
++            })
++            .collect();
++        let optional = |field: Option<Vec<u8>>| field.map_or(Value::Null, Value::Bytes);
++        let payload = map(vec![
++            ("module_id", Value::Text(self.module_id.clone())),
++            ("digest", Value::Text("SHA384".to_string())),
++            ("timestamp", Value::from(timestamp)),
++            ("pcrs", Value::Map(pcrs)),
++            ("certificate", Value::Bytes(vec![0; 64])),
++            ("cabundle", Value::Array(vec![Value::Bytes(vec![0; 64])])),
++            ("public_key", optional(public_key)),
++            ("user_data", optional(user_data)),
++            ("nonce", optional(nonce)),
++        ]);
++        // Protected header: the algorithm is -1, since nothing signs the document.
++        let protected = Value::Map(vec![(Value::from(1u64), Value::from(-1i64))]);
++        let cose = Value::Array(vec![
++            Value::Bytes(encode(&protected)),
++            Value::Map(vec![]),
++            Value::Bytes(encode(&payload)),
++            Value::Bytes(vec![0; 64]),
++        ]);
++        encode(&cose)
++    }
++
++    /// Answers a request and writes the response across the writable
++    /// descriptors, returning the number of bytes written.
++    fn write_response(
++        &mut self,
++        mem: &GuestMemoryMmap,
++        request: &[u8],
++        targets: &[DescriptorChain],
++    ) -> u32 {
++        let capacity = targets.iter().map(desc_len).fold(0usize, usize::saturating_add);
++        let mut response = encode(&self.respond(request));
++        if response.len() > capacity {
++            response = encode(&error("BufferTooSmall"));
++        }
++        let mut offset = 0;
++        for desc in targets {
++            if offset >= response.len() {
++                break;
++            }
++            let end = offset.saturating_add(desc_len(desc)).min(response.len());
++            if let Err(err) = mem.write_slice(&response[offset..end], desc.addr) {
++                error!("nsm: {err}");
++                return 0;
++            }
++            offset = end;
++        }
++        u32::try_from(offset).unwrap_or(u32::MAX)
++    }
++
++    fn process_queue(&mut self) -> Result<(), InvalidAvailIdx> {
++        // A cheap handle, so this borrow does not overlap the PCR updates.
++        let mem = self
++            .device_state
++            .active_state()
++            .expect("Device is not initialized")
++            .mem
++            .clone();
++        let mut used_any = false;
++        while let Some(head) = self.queues[NSM_QUEUE].pop()? {
++            let (request, mut targets) = match read_chain(&mem, head) {
++                Ok(chain) => chain,
++                Err(err) => {
++                    // Return the chain unanswered rather than guess which
++                    // chain holds its response buffer.
++                    error!("nsm: {err}");
++                    if let Err(err) = self.queues[NSM_QUEUE].add_used(head.index, 0) {
++                        error!("nsm: Could not add used descriptor to queue: {err}");
++                        break;
++                    }
++                    used_any = true;
++                    continue;
++                }
++            };
++
++            // The mainline driver chains the response buffer after the
++            // request; AWS's out-of-tree driver queues it as the next chain.
++            let mut response_head = None;
++            if targets.is_empty() {
++                match self.queues[NSM_QUEUE].pop()? {
++                    Some(second) => {
++                        response_head = Some(second);
++                        match read_chain(&mem, second) {
++                            Ok((_, second_targets)) => targets = second_targets,
++                            Err(err) => error!("nsm: {err}"),
++                        }
++                    }
++                    None => warn!("nsm: request without a response buffer"),
++                }
++            }
++
++            let written = if targets.is_empty() {
++                0
++            } else {
++                self.write_response(&mem, &request, &targets)
++            };
++            let (head_len, second_len) = match response_head {
++                Some(_) => (0, written),
++                None => (written, 0),
++            };
++            if let Err(err) = self.queues[NSM_QUEUE].add_used(head.index, head_len) {
++                error!("nsm: Could not add used descriptor to queue: {err}");
++                break;
++            }
++            if let Some(second) = response_head {
++                if let Err(err) = self.queues[NSM_QUEUE].add_used(second.index, second_len) {
++                    error!("nsm: Could not add used descriptor to queue: {err}");
++                    break;
++                }
++            }
++            used_any = true;
++        }
++        self.queues[NSM_QUEUE].advance_used_ring_idx();
++
++        if used_any {
++            self.signal_used_queue()
++                .unwrap_or_else(|err| error!("nsm: {err:?}"));
++        }
++        Ok(())
++    }
++
++    pub(crate) fn process_queue_event(&mut self) {
++        if let Err(err) = self.queue_events[NSM_QUEUE].read() {
++            error!("Failed to read nsm queue event: {err}");
++        } else if let Err(err) = self.process_queue() {
++            error!("nsm: {err:?}");
++        }
++    }
++
++    pub(crate) fn activate_event(&self) -> &EventFd {
++        &self.activate_event
++    }
++}
++
++fn desc_len(desc: &DescriptorChain) -> usize {
++    usize::try_from(desc.len).unwrap_or(usize::MAX)
++}
++
++/// Splits a chain into the request bytes it carries and its writable
++/// descriptors. At most one byte past the request limit is read, enough to
++/// reject the request without trusting the guest's descriptor lengths.
++fn read_chain(
++    mem: &GuestMemoryMmap,
++    head: DescriptorChain,
++) -> Result<(Vec<u8>, Vec<DescriptorChain>), NsmError> {
++    let mut request = Vec::new();
++    let mut targets = Vec::new();
++    let mut next = Some(head);
++    while let Some(desc) = next {
++        if desc.is_write_only() {
++            targets.push(desc);
++        } else {
++            let room = (REQUEST_MAX_SIZE + 1).saturating_sub(request.len());
++            let take = desc_len(&desc).min(room);
++            if take > 0 {
++                let start = request.len();
++                request.resize(start + take, 0);
++                mem.read_slice(&mut request[start..], desc.addr)?;
++            }
++        }
++        next = desc.next_descriptor();
++    }
++    Ok((request, targets))
++}
++
++fn encode(value: &Value) -> Vec<u8> {
++    let mut out = Vec::new();
++    ciborium::ser::into_writer(value, &mut out)
++        .expect("CBOR encoding of an in-memory value cannot fail");
++    out
++}
++
++fn map(entries: Vec<(&str, Value)>) -> Value {
++    Value::Map(
++        entries
++            .into_iter()
++            .map(|(key, value)| (Value::Text(key.to_string()), value))
++            .collect(),
++    )
++}
++
++fn error(kind: &str) -> Value {
++    map(vec![("Error", Value::Text(kind.to_string()))])
++}
++
++fn field<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
++    args.as_map()?
++        .iter()
++        .find(|(name, _)| name.as_text() == Some(key))
++        .map(|(_, value)| value)
++}
++
++fn index_arg(args: &Value, key: &str) -> Option<usize> {
++    let integer = field(args, key)?.as_integer()?;
++    usize::try_from(u64::try_from(integer).ok()?).ok()
++}
++
++/// A byte field that may be absent or null. Err means it had another type.
++fn bytes_arg(args: &Value, key: &str) -> Result<Option<Vec<u8>>, ()> {
++    match field(args, key) {
++        None | Some(Value::Null) => Ok(None),
++        Some(Value::Bytes(data)) => Ok(Some(data.clone())),
++        Some(Value::Text(text)) => Ok(Some(text.as_bytes().to_vec())),
++        Some(_) => Err(()),
++    }
++}
++
++fn get_random() -> Value {
++    let mut random = vec![0u8; RANDOM_LEN];
++    if rand::fill(&mut random).is_err() {
++        return error("InternalError");
++    }
++    map(vec![("GetRandom", map(vec![("random", Value::Bytes(random))]))])
++}
++
++impl VirtioDevice for Nsm {
++    impl_device_type!(VirtioDeviceType::Nsm);
++
++    fn id(&self) -> &str {
++        NSM_DEV_ID
++    }
++
++    fn queues(&self) -> &[Queue] {
++        &self.queues
++    }
++
++    fn queues_mut(&mut self) -> &mut [Queue] {
++        &mut self.queues
++    }
++
++    fn queue_events(&self) -> &[EventFd] {
++        &self.queue_events
++    }
++
++    fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
++        self.device_state
++            .active_state()
++            .expect("Device is not initialized")
++            .interrupt
++            .deref()
++    }
++
++    fn avail_features(&self) -> u64 {
++        self.avail_features
++    }
++
++    fn acked_features(&self) -> u64 {
++        self.acked_features
++    }
++
++    fn set_acked_features(&mut self, acked_features: u64) {
++        self.acked_features = acked_features;
++    }
++
++    fn read_config(&self, _offset: u64, mut _data: &mut [u8]) {}
++
++    fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
++
++    fn is_activated(&self) -> bool {
++        self.device_state.is_activated()
++    }
++
++    fn activate(
++        &mut self,
++        mem: GuestMemoryMmap,
++        interrupt: Arc<dyn VirtioInterrupt>,
++    ) -> Result<(), ActivateError> {
++        for q in self.queues.iter_mut() {
++            q.initialize(&mem)
++                .map_err(ActivateError::QueueMemoryError)?;
++        }
++
++        self.activate_event
++            .write(1)
++            .map_err(|_| ActivateError::EventFd)?;
++        self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
++        Ok(())
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/nsm/event_handler.rs b/src/vmm/src/devices/virtio/nsm/event_handler.rs
+new file mode 100644
+index 0000000..7d720d5
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/nsm/event_handler.rs
+@@ -0,0 +1,82 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++use event_manager::{EventOps, Events, MutEventSubscriber};
++use vmm_sys_util::epoll::EventSet;
++
++use super::{NSM_QUEUE, Nsm};
++use crate::devices::virtio::device::VirtioDevice;
++use crate::logger::{error, warn};
++
++impl Nsm {
++    const PROCESS_ACTIVATE: u32 = 0;
++    const PROCESS_QUEUE: u32 = 1;
++
++    fn register_runtime_events(&self, ops: &mut EventOps) {
++        if let Err(err) = ops.add(Events::with_data(
++            &self.queue_events()[NSM_QUEUE],
++            Self::PROCESS_QUEUE,
++            EventSet::IN,
++        )) {
++            error!("nsm: Failed to register queue event: {err}");
++        }
++    }
++
++    fn register_activate_event(&self, ops: &mut EventOps) {
++        if let Err(err) = ops.add(Events::with_data(
++            self.activate_event(),
++            Self::PROCESS_ACTIVATE,
++            EventSet::IN,
++        )) {
++            error!("nsm: Failed to register activate event: {err}");
++        }
++    }
++
++    fn process_activate_event(&self, ops: &mut EventOps) {
++        if let Err(err) = self.activate_event().read() {
++            error!("nsm: Failed to consume activate event: {err}");
++        }
++
++        self.register_runtime_events(ops);
++        if let Err(err) = ops.remove(Events::with_data(
++            self.activate_event(),
++            Self::PROCESS_ACTIVATE,
++            EventSet::IN,
++        )) {
++            error!("nsm: Failed to un-register activate event: {err}");
++        }
++    }
++}
++
++impl MutEventSubscriber for Nsm {
++    fn init(&mut self, ops: &mut event_manager::EventOps) {
++        if self.is_activated() {
++            self.register_runtime_events(ops);
++        } else {
++            self.register_activate_event(ops);
++        }
++    }
++
++    fn process(&mut self, events: event_manager::Events, ops: &mut event_manager::EventOps) {
++        let event_set = events.event_set();
++        let source = events.data();
++
++        if !event_set.contains(EventSet::IN) {
++            warn!("nsm: Received unknown event: {event_set:?} from source {source}");
++            return;
++        }
++
++        if !self.is_activated() {
++            warn!("nsm: The device is not activated yet. Spurious event received: {source}");
++            return;
++        }
++
++        match source {
++            Self::PROCESS_ACTIVATE => self.process_activate_event(ops),
++            Self::PROCESS_QUEUE => self.process_queue_event(),
++            _ => {
++                warn!("nsm: Unknown event received: {source}");
++            }
++        }
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/nsm/mod.rs b/src/vmm/src/devices/virtio/nsm/mod.rs
+new file mode 100644
+index 0000000..0cf5f8e
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/nsm/mod.rs
+@@ -0,0 +1,13 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Software Nitro Secure Module for booting Nitro enclave images under KVM.
++
++pub mod device;
++mod event_handler;
++
++pub use self::device::{Nsm, NsmError};
++
++pub(crate) const NSM_NUM_QUEUES: usize = 1;
++
++pub(crate) const NSM_QUEUE: usize = 0;
+diff --git a/src/vmm/src/devices/virtio/vsock/mod.rs b/src/vmm/src/devices/virtio/vsock/mod.rs
+index cc9f774..3b96459 100644
+--- a/src/vmm/src/devices/virtio/vsock/mod.rs
++++ b/src/vmm/src/devices/virtio/vsock/mod.rs
+@@ -87,7 +87,7 @@ mod defs {
+         /// Stream / connection-oriented packet (the only currently valid type).
+         pub const VSOCK_TYPE_STREAM: u16 = 1;
+ 
+-        pub const VSOCK_HOST_CID: u64 = 2;
++        pub const VSOCK_HOST_CID: u64 = 3;
+     }
+ }
+ 
+diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
+index 2e38960..0b72842 100644
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -378,6 +378,7 @@ impl Vmm {
+ 
+         self.device_manager
+             .for_each_virtio_device(|device_type, device| match device_type {
++                VirtioDeviceType::Nsm => {}
+                 VirtioDeviceType::Block => {
+                     if let Some(b) = device.as_any().downcast_ref::<Block>() {
+                         block.push(b.config());
+@@ -447,6 +448,8 @@ impl Vmm {
+             network_interfaces: net,
+             vsock,
+             entropy,
++            // The emulated NSM is a test device and is not reported after boot.
++            nsm: None,
+             pmem_devices: pmem,
+             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
+             serial_config: None,
+diff --git a/src/vmm/src/resources.rs b/src/vmm/src/resources.rs
+index cc45aaf..4480a10 100644
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -22,6 +22,7 @@ use crate::vmm_config::boot_source::{
+ };
+ use crate::vmm_config::drive::*;
+ use crate::vmm_config::entropy::*;
++use crate::vmm_config::nsm::*;
+ use crate::vmm_config::instance_info::InstanceInfo;
+ use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
+ use crate::vmm_config::memory_hotplug::{MemoryHotplugConfig, MemoryHotplugConfigError};
+@@ -63,6 +64,8 @@ pub enum ResourcesError {
+     VsockDevice(#[from] VsockConfigError),
+     /// Entropy device error: {0}
+     EntropyDevice(#[from] EntropyDeviceError),
++    /// NSM device error: {0}
++    NsmDevice(#[from] NsmDeviceError),
+     /// Pmem device error: {0}
+     PmemDevice(#[from] PmemConfigError),
+     /// Memory hotplug config error: {0}
+@@ -94,6 +97,7 @@ pub struct VmmConfig {
+     pub network_interfaces: Vec<NetworkInterfaceConfig>,
+     pub vsock: Option<VsockDeviceConfig>,
+     pub entropy: Option<EntropyDeviceConfig>,
++    pub nsm: Option<NsmDeviceConfig>,
+     #[serde(default, rename = "pmem")]
+     pub pmem_devices: Vec<PmemConfig>,
+     #[serde(skip)]
+@@ -119,6 +123,8 @@ pub struct VmResources {
+     pub net_builder: NetBuilder,
+     /// The entropy device builder.
+     pub entropy: EntropyDeviceBuilder,
++    /// The emulated NSM device builder.
++    pub nsm: NsmDeviceBuilder,
+     /// The pmem devices.
+     pub pmem: PmemBuilder,
+     /// The memory hotplug configuration.
+@@ -212,6 +218,10 @@ impl VmResources {
+             resources.build_entropy_device(entropy_device_config)?;
+         }
+ 
++        if let Some(nsm_device_config) = vmm_config.nsm {
++            resources.build_nsm_device(nsm_device_config)?;
++        }
++
+         for pmem_config in vmm_config.pmem_devices.into_iter() {
+             resources.build_pmem_device(pmem_config)?;
+         }
+@@ -373,6 +383,11 @@ impl VmResources {
+         self.entropy.insert(body)
+     }
+ 
++    /// Builds the emulated NSM device to be attached when the VM starts.
++    pub fn build_nsm_device(&mut self, body: NsmDeviceConfig) -> Result<(), NsmDeviceError> {
++        self.nsm.insert(body)
++    }
++
+     /// Builds a pmem device to be attached when the VM starts.
+     pub fn build_pmem_device(&mut self, body: PmemConfig) -> Result<(), PmemConfigError> {
+         let has_block_root = self.block.has_root_device();
+@@ -534,6 +549,7 @@ impl From<&VmResources> for VmmConfig {
+             network_interfaces: resources.net_builder.configs(),
+             vsock: resources.vsock.config(),
+             entropy: resources.entropy.config(),
++            nsm: resources.nsm.config(),
+             pmem_devices: resources.pmem.configs(),
+             // serial_config is marked serde(skip) so that it doesnt end up in snapshots.
+             serial_config: None,
+diff --git a/src/vmm/src/vmm_config/mod.rs b/src/vmm/src/vmm_config/mod.rs
+index 9a4c104..d778286 100644
+--- a/src/vmm/src/vmm_config/mod.rs
++++ b/src/vmm/src/vmm_config/mod.rs
+@@ -16,6 +16,8 @@ pub mod boot_source;
+ pub mod drive;
+ /// Wrapper for configuring the entropy device attached to the microVM.
+ pub mod entropy;
++/// Wrapper for configuring the emulated NSM device attached to the microVM.
++pub mod nsm;
+ /// Wrapper over the microVM general information attached to the microVM.
+ pub mod instance_info;
+ /// Wrapper for configuring the memory and CPU of the microVM.
+diff --git a/src/vmm/src/vmm_config/nsm.rs b/src/vmm/src/vmm_config/nsm.rs
+new file mode 100644
+index 0000000..512a014
+--- /dev/null
++++ b/src/vmm/src/vmm_config/nsm.rs
+@@ -0,0 +1,100 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++use std::fs;
++use std::sync::{Arc, Mutex};
++
++use serde::{Deserialize, Serialize};
++
++use crate::devices::virtio::nsm::device::{MAX_PCRS, PCR_LEN};
++use crate::devices::virtio::nsm::{Nsm, NsmError};
++
++/// Default module identifier, matching QEMU's nitro-enclave machine.
++const DEFAULT_MODULE_ID: &str = "i-234-enc5678";
++
++/// Configuration of the emulated Nitro Secure Module.
++#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct NsmDeviceConfig {
++    /// JSON file with the image measurements as `nitro-cli build-enclave`
++    /// prints them: `{"PCR0": "<hex>", "PCR1": "<hex>", ...}`.
++    pub pcrs_path: String,
++    /// Module identifier reported in attestation documents.
++    pub module_id: Option<String>,
++}
++
++/// Errors that can occur while handling configuration for an NSM device.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum NsmDeviceError {
++    /// Could not read the PCR file: {0}
++    ReadPcrs(#[from] std::io::Error),
++    /// Could not parse the PCR file: {0}
++    ParsePcrs(#[from] serde_json::Error),
++    /// {0} is not a hex-encoded SHA-384 value
++    InvalidPcr(String),
++    /// Could not create NSM device: {0}
++    CreateDevice(#[from] NsmError),
++}
++
++fn parse_pcrs(json: &str) -> Result<[[u8; PCR_LEN]; MAX_PCRS], NsmDeviceError> {
++    let values: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)?;
++    let mut pcrs = [[0u8; PCR_LEN]; MAX_PCRS];
++    for (index, pcr) in pcrs.iter_mut().enumerate() {
++        let key = format!("PCR{index}");
++        let Some(value) = values.get(&key) else {
++            continue;
++        };
++        *pcr = value
++            .as_str()
++            .and_then(decode_hex)
++            .ok_or(NsmDeviceError::InvalidPcr(key))?;
++    }
++    Ok(pcrs)
++}
++
++fn decode_hex(hex: &str) -> Option<[u8; PCR_LEN]> {
++    if !hex.is_ascii() || hex.len() != PCR_LEN * 2 {
++        return None;
++    }
++    let mut out = [0u8; PCR_LEN];
++    for (i, byte) in out.iter_mut().enumerate() {
++        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
++    }
++    Some(out)
++}
++
++/// A builder type used to construct an NSM device.
++#[derive(Debug, Default)]
++pub struct NsmDeviceBuilder {
++    device: Option<Arc<Mutex<Nsm>>>,
++    config: Option<NsmDeviceConfig>,
++}
++
++impl NsmDeviceBuilder {
++    /// Create a new instance for the builder.
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// Build the NSM device from its configuration.
++    pub fn insert(&mut self, config: NsmDeviceConfig) -> Result<(), NsmDeviceError> {
++        let pcrs = parse_pcrs(&fs::read_to_string(&config.pcrs_path)?)?;
++        let module_id = config
++            .module_id
++            .clone()
++            .unwrap_or_else(|| DEFAULT_MODULE_ID.to_string());
++        self.device = Some(Arc::new(Mutex::new(Nsm::new(module_id, pcrs)?)));
++        self.config = Some(config);
++        Ok(())
++    }
++
++    /// Get a reference to the device, if one is configured.
++    pub fn get(&self) -> Option<&Arc<Mutex<Nsm>>> {
++        self.device.as_ref()
++    }
++
++    /// The configuration the device was built from.
++    pub fn config(&self) -> Option<NsmDeviceConfig> {
++        self.config.clone()
++    }
++}

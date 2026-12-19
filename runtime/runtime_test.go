@@ -182,6 +182,13 @@ func TestAppEnv(t *testing.T) {
 	}
 }
 
+type fakeInProcessApp struct {
+	fakeAppProcess
+	exit chan error
+}
+
+func (a *fakeInProcessApp) Wait() error { return <-a.exit }
+
 type fakeAppProcess struct {
 	stops int
 	err   error
@@ -205,6 +212,32 @@ func TestCheckAppBinary(t *testing.T) {
 	require.Error(t, checkAppBinary(write("not-executable", 0o644)))
 	require.Error(t, checkAppBinary(filepath.Join(dir, "missing")))
 	require.Error(t, checkAppBinary(dir))
+}
+
+func TestInProcessAppReadiness(t *testing.T) {
+	rt := NewRuntimeState()
+	failed := errors.New("failed to start")
+	_, err := startInProcess(t.Context(), rt, InProcessApp{
+		Start: func(context.Context, EstablishedState) (RunningApp, error) { return nil, failed },
+	}, EstablishedState{})
+	require.ErrorIs(t, err, failed)
+	require.False(t, rt.Ready())
+
+	want := EstablishedState{LockedBucket: "bucket"}
+	app := &fakeInProcessApp{exit: make(chan error)}
+	running, err := startInProcess(t.Context(), rt, InProcessApp{
+		Start: func(_ context.Context, state EstablishedState) (RunningApp, error) {
+			require.Equal(t, want, state)
+			return app, nil
+		},
+	}, want)
+	require.NoError(t, err)
+	require.Same(t, app, running)
+	require.True(t, rt.Ready())
+
+	app.exit <- errors.New("crashed")
+	require.ErrorContains(t, <-rt.ChildDone(), "crashed")
+	require.Equal(t, UpstreamAppInfo{Exited: true, Error: "crashed"}, rt.UpstreamAppInfo())
 }
 
 func TestSuperviseContextDoneStopsApp(t *testing.T) {

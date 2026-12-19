@@ -63,8 +63,8 @@ func prefix16(s string) string {
 	return s[:min(16, len(s))]
 }
 
-// forEachObjectVersion pages a versioned listing
-func forEachObjectVersion(
+// ForEachObjectVersion pages a versioned listing
+func ForEachObjectVersion(
 	ctx context.Context,
 	s3api S3API,
 	bucket, prefix string,
@@ -110,11 +110,11 @@ func forEachObjectVersion(
 	}
 }
 
-// readLockedVersion returns one exact version's body if it is a single-part
+// ReadLockedVersion returns one exact version's body if it is a single-part
 // upload retained under compliance mode for the configured period. A version
 // S3 answers for and that falls short reports false and is logged as what; a
 // failed read, or a lock S3 will not disclose, is an error wrapping storeErr.
-func readLockedVersion(
+func ReadLockedVersion(
 	ctx context.Context,
 	s3api S3API,
 	bucket, key, versionID string,

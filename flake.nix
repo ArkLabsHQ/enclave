@@ -74,6 +74,30 @@
                 tags = [ "netgo" ];
               });
 
+              authblk = pkgs.buildGoModule {
+                pname = "authblk";
+                inherit version;
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./database
+                    ./runtime
+                    ./internal/migration
+                    ./internal/signing
+                  ];
+                };
+                modRoot = "database";
+                subPackages = [ "cmd/authblk" ];
+                vendorHash = "sha256-GrBZYnYiuXti9wKzZ67w7PeuWr4L/Zrl8Jh2cipdNxg=";
+                env.CGO_ENABLED = "0";
+              };
+
+              # The init of a PostgreSQL sandbox, see lib.buildDatabaseImage.
+              database = self.packages.${system}.authblk.overrideAttrs {
+                pname = "database";
+                subPackages = [ "cmd/database" ];
+              };
+
               # x86_64-linux only, like runtime: aarch64 EIFs measure correctly but
               # cannot boot. Built from nix/tests/test-app, and exposed so this repo can
               # exercise its own eif-build workflow against a real EIF.
@@ -141,10 +165,36 @@
             previous-release
             ;
         }).checks
+        // (import ./nix/tests/database.nix {
+          inherit pkgs;
+          authblk = self.packages.${system}.authblk;
+        }).checks
+        // {
+          database-enclave = import ./nix/tests/database-enclave.nix {
+            inherit pkgs self;
+            inherit (import ./nix/tests { inherit pkgs system self previous-release; })
+              awsNode
+              commonEifEnv
+              ;
+          };
+        }
+      );
+
+      # nix build .#database-bench.10, for a 10 GiB database
+      legacyPackages = forSystems enclaveSystems (
+        { pkgs, system, ... }:
+        {
+          database-bench =
+            (import ./nix/tests/database.nix {
+              inherit pkgs;
+              authblk = self.packages.${system}.authblk;
+            }).benchmarks;
+        }
       );
 
       lib = {
         buildEif = import ./nix/build-eif.nix { inherit self aws-nitro-util; };
+        buildDatabaseImage = import ./nix/build-database-image.nix { inherit self; };
       };
     };
 }

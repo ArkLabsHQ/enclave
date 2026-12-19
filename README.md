@@ -32,6 +32,7 @@ development shell additionally support `aarch64-linux` and `aarch64-darwin`.
 | Path | Contents |
 |---|---|
 | `runtime/` | The Go runtime that runs as PID 1 inside the enclave. Separate Go module, `github.com/ArkLabsHQ/enclave/runtime`. |
+| `database/` | Authenticated block storage for running unmodified PostgreSQL on a disk the host controls. Separate Go module, `github.com/ArkLabsHQ/enclave/database`. |
 | `client/` | Go client library for attestation-verified requests. Part of the root module. |
 | `internal/signing/` | The signed-response wire format, shared by `client/` and `runtime/`. Separate Go module, `github.com/ArkLabsHQ/enclave/internal/signing`. |
 | `cmd/enclave/` | The `enclave` CLI. |

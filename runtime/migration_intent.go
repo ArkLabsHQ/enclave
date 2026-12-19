@@ -295,7 +295,7 @@ func (l *migrationIntentLog) verifyIntentExistence(
 ) (*migrationIntent, error) {
 	key := migrationIntentObjectKey(expected.SourcePCR0, expected.Sequence)
 	var recorded *migrationIntent
-	err := forEachObjectVersion(ctx, l.s3, l.bucket, key,
+	err := ForEachObjectVersion(ctx, l.s3, l.bucket, key,
 		errMigrationIntentStoreUnavailable, "verify appended migration intent",
 		func(listedKey, listedVersion string, publishedAt *time.Time) (bool, error) {
 			if listedKey != key || listedVersion != versionID || publishedAt == nil {
@@ -446,7 +446,7 @@ func (l *migrationIntentLog) forEachIntentVersion(
 	sourcePCR0 string,
 	readVersion func(key, versionID string, sequence uint64, publishedAt time.Time) error,
 ) error {
-	return forEachObjectVersion(ctx, l.s3, l.bucket, migrationIntentPrefix+sourcePCR0+"/",
+	return ForEachObjectVersion(ctx, l.s3, l.bucket, migrationIntentPrefix+sourcePCR0+"/",
 		errMigrationIntentStoreUnavailable, "list migration intents",
 		func(key, versionID string, lastModified *time.Time) (bool, error) {
 			if versionID == "" || lastModified == nil {
@@ -477,7 +477,7 @@ func (l *migrationIntentLog) readIntent(
 	publishedAt time.Time,
 ) (migrationIntentObjectV1, []byte, bool, error) {
 	var entry migrationIntentObjectV1
-	body, ok, err := readLockedVersion(
+	body, ok, err := ReadLockedVersion(
 		ctx, l.s3, l.bucket, key, versionID, publishedAt,
 		l.retention, l.writeTimeout(), errMigrationIntentStoreUnavailable, "migration intent",
 	)

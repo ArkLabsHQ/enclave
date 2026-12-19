@@ -177,7 +177,7 @@ func readSnapshot(
 	var unreadableErr error
 	ambiguous := false
 	versions := 0
-	err := forEachObjectVersion(ctx, s3api, bucket, key, errSnapshotStoreUnavailable,
+	err := ForEachObjectVersion(ctx, s3api, bucket, key, errSnapshotStoreUnavailable,
 		"list snapshots",
 		func(versionKey, versionID string, lastModified *time.Time) (bool, error) {
 			if versionKey != key || versionID == "" || lastModified == nil {
@@ -185,7 +185,7 @@ func readSnapshot(
 			}
 			versions++
 			publishedAt := lastModified.UTC()
-			body, ok, err := readLockedVersion(
+			body, ok, err := ReadLockedVersion(
 				ctx, s3api, bucket, key, versionID, publishedAt,
 				cfg.SnapshotRetention, cfg.IntentWriteTimeout,
 				errSnapshotStoreUnavailable, "snapshot",

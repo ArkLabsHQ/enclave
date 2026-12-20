@@ -215,3 +215,20 @@ on the instance, outside any sandbox, with 4 CPUs and 2 GiB. Each ran once.
   wait for the previous writer.
 - **Memory** of the database program peaked at 427 MiB at 10 GiB and 533 MiB at
   100 GiB.
+
+### Cost of the checkpoints
+
+One checkpoint every 30 s is about 1.05 million a year. The total S3 cost for one
+database, if none is ever deleted:
+
+| After | Checkpoints | Data | Requests | Storage | Total |
+|---|---|---|---|---|---|
+| 1 year | 1.05 million | 0.2 GB | $12.26 | $0.15 | **$12** |
+| 3 years | 3.2 million | 0.6 GB | $36.77 | $1.33 | **$38** |
+| 5 years | 5.3 million | 1.1 GB | $61.28 | $3.68 | **$65** |
+| 10 years | 10.5 million | 2.2 GB | $122.57 | $14.74 | **$137** |
+
+This is calculated, not measured, from S3 prices in Frankfurt in December 2026,
+before tax. A checkpoint is 221 bytes and takes four requests: a write, a list and
+two reads. Storage is counted at 1 KB each, to allow for metadata. Heavy writing adds
+checkpoints, because one is also made whenever the commit log fills up.

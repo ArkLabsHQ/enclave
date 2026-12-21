@@ -274,3 +274,71 @@ maximum unprotected age must be longer than the interval, so it would grow to ab
 6 minutes. A new sandbox must wait that long after a kill, so every restart would
 take 6–7 minutes instead of 1–2, and the host could drop up to 6 minutes of commits
 instead of 60 s.
+
+### Memory for the Merkle tree
+
+What the volume keeps in memory to check blocks, for a full volume. Measured by
+building these structures and reading Go's heap size:
+
+| Volume | Blocks (8 KiB) | Level 0 nodes | Nodes above level 0 | Slot maps | Total |
+|---|---|---|---|---|---|
+| 10 GiB | 1,310,720 | 10,240 | 81 | 0.8 MiB | **43.3 MiB** |
+| 100 GiB | 13,107,200 | 102,400 | 808 | 7.8 MiB | **55.1 MiB** |
+| 500 GiB | 65,536,000 | 512,000 | 4,033 | 39.1 MiB | **107.6 MiB** |
+| 1 TiB | 134,217,728 | 1,048,576 | 8,257 | 80 MiB | **176.4 MiB** |
+
+What makes up the total:
+
+- **Tree nodes: 5,376 bytes each in memory.** A node holds 128 tags of 32 bytes and
+  128 slot numbers of 8 bytes (5,120 bytes), and Go rounds the allocation up to
+  5,376.
+- **Nodes above level 0 always stay in memory:** 0.4 MiB at 10 GiB, 4.1 MiB at
+  100 GiB, 20.7 MiB at 500 GiB and 42.3 MiB at 1 TiB.
+- **Level 0 nodes hold the block tags.** At most 8,192 of them are cached (the
+  64 MiB tag cache, counted in 8 KiB pages), which is 42 MiB at any size. The others
+  are read from the disk and checked against their parent when needed.
+- **The slot maps use 1 bit per slot:** the live map, the used map, and one copy per
+  checkpoint not yet released. That's four maps when a checkpoint is being
+  published, and the disk has 5 slots for every 4 blocks.
+- **Lists of level 0 nodes:** 12 bytes per level 0 node, which is 5.9 MiB at 500 GiB
+  and 12 MiB at 1 TiB.
+
+The cache holds 80% of the level 0 nodes at 10 GiB, 8% at 100 GiB, 1.6% at 500 GiB
+and 0.8% at 1 TiB. When a node isn't in the cache, reading a block takes a second
+disk read.
+
+**Not included:** level 0 nodes changed since the last checkpoint (see below), the
+8 MiB commit buffer, the runtime and PostgreSQL.
+
+**For comparison:** the whole database program peaked at 427 MiB in the 10 GiB
+benchmark and 533 MiB in the 100 GiB one. That is far more than the tree needs, and
+what uses the rest hasn't been measured yet.
+
+The size that matters is the volume's size, not how much data is in it. Nodes over
+parts of the volume that were never written aren't allocated.
+
+#### If every level 0 node is in memory
+
+A level 0 node that changed since the last checkpoint can't leave the cache until
+that checkpoint has saved it. So if writes reach every part of the volume within one
+checkpoint interval, the whole tree is in memory at once. Measured the same way:
+
+| Volume | Level 0 nodes | Normal, cache full | All level 0 nodes in memory |
+|---|---|---|---|
+| 10 GiB | 10,240 | 43.3 MiB | **53.8 MiB** |
+| 100 GiB | 102,400 | 55.1 MiB | **538.1 MiB** |
+| 500 GiB | 512,000 | 107.6 MiB | **2,690.6 MiB (2.6 GiB)** |
+| 1 TiB | 1,048,576 | 176.4 MiB | **5,510.4 MiB (5.4 GiB)** |
+
+- **Each level 0 node covers 1 MiB of the volume** (128 blocks of 8 KiB) and takes
+  5,376 bytes in memory. Every distinct MiB written since the last checkpoint keeps
+  one node in memory until the next checkpoint has saved it.
+- **To reach the worst case,** at least one block in every MiB must change between
+  two checkpoints: 4 GiB of scattered writes within 30 s at 500 GiB, and 8 GiB at
+  1 TiB.
+- **Nothing in the code limits this today.** Eviction skips changed nodes, and the
+  only things that make a checkpoint come early are a full commit log and running
+  out of free slots.
+- **The sandbox in our benchmark had 2.5 GiB**, so at 500 GiB or more, heavy
+  scattered writes could make it run out of memory. Before using volumes that large,
+  the number of changed nodes should also make a checkpoint come early.

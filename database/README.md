@@ -218,17 +218,59 @@ on the instance, outside any sandbox, with 4 CPUs and 2 GiB. Each ran once.
 
 ### Cost of the checkpoints
 
-One checkpoint every 30 s is about 1.05 million a year. The total S3 cost for one
-database, if none is ever deleted:
+**A checkpoint is 221 bytes, always**, fixed by its format (`Checkpoint.seal` in
+`checkpoint.go`):
 
-| After | Checkpoints | Data | Requests | Storage | Total |
+| Part | Bytes |
+|---|---|
+| Format marker `enclave database checkpoint\n` | 28 |
+| Database ID | 32 |
+| Checkpoint number | 8 |
+| Writer ID | 16 |
+| Merkle root, and the slot holding it | 32 + 8 |
+| Start of the commit log: writer ID, sequence, segment, segment size | 16 + 8 + 8 + 8 |
+| Block count, slot count | 8 + 8 |
+| Maximum unprotected age | 8 |
+| Released | 1 |
+| HMAC-SHA256 over all of the above | 32 |
+| **Total** | **221** |
+
+**Each checkpoint makes four S3 requests:** `PutObject` to write it, then
+`ListObjectVersions`, `GetObjectRetention` and `GetObject` to confirm that exactly
+this checkpoint is stored, locked.
+
+**Prices** for S3 Standard in Frankfurt, from AWS's price list of 14 December 2026,
+before tax:
+
+- PUT and LIST: $0.0054 per 1,000
+- GET and all other requests: $0.0043 per 10,000
+- Storage: $0.0245 per GB-month
+
+**Requests per checkpoint:** 2 × $0.0000054 + 2 × $0.00000043 = $0.0000117.
+
+**Checkpoints:** one every 30 s is 2,880 a day, or 1,051,200 in a 365-day year.
+
+**Total for one database, if no checkpoint is ever deleted:**
+
+| After | Checkpoints | Data stored | Requests | Storage | Total |
 |---|---|---|---|---|---|
-| 1 year | 1.05 million | 0.2 GB | $12.26 | $0.15 | **$12** |
-| 3 years | 3.2 million | 0.6 GB | $36.77 | $1.33 | **$38** |
-| 5 years | 5.3 million | 1.1 GB | $61.28 | $3.68 | **$65** |
-| 10 years | 10.5 million | 2.2 GB | $122.57 | $14.74 | **$137** |
+| 1 year | 1,051,200 | 232 MB | $12.26 | $0.03 | **$12.29** |
+| 3 years | 3,153,600 | 697 MB | $36.77 | $0.31 | **$37.08** |
+| 5 years | 5,256,000 | 1.16 GB | $61.28 | $0.85 | **$62.14** |
+| 10 years | 10,512,000 | 2.32 GB | $122.57 | $3.42 | **$125.98** |
 
-This is calculated, not measured, from S3 prices in Frankfurt in December 2026,
-before tax. A checkpoint is 221 bytes and takes four requests: a write, a list and
-two reads. Storage is counted at 1 KB each, to allow for metadata. Heavy writing adds
-checkpoints, because one is also made whenever the commit log fills up.
+- **Requests** = checkpoints × $0.0000117.
+- **Data stored** = checkpoints × 221 bytes, with 1 GB counted as 10⁹ bytes.
+- **Storage:** the data grows by 19.4 MB a month and each month is billed for what
+  is stored then, so after *m* months the cost is $0.0245 × 0.0194 × *m*² / 2.
+- **Per-object overhead:** S3 may also bill each object's 40-byte key and metadata.
+  Even at 1 KB per checkpoint, storage after 10 years would cost $15.45 instead of
+  $3.42.
+- **Not included:** requests at each start, retries after a failed checkpoint, extra
+  checkpoints when heavy writing fills the commit log early, and NAT gateway charges.
+
+**Why 30 s and not 5 minutes:** 5 minutes would save about $11 a year. But the
+maximum unprotected age must be longer than the interval, so it would grow to about
+6 minutes. A new sandbox must wait that long after a kill, so every restart would
+take 6–7 minutes instead of 1–2, and the host could drop up to 6 minutes of commits
+instead of 60 s.

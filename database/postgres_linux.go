@@ -97,17 +97,19 @@ func (d *runningDatabase) Wait() error {
 
 // Stop shuts PostgreSQL down and closes the volume with a final checkpoint.
 func (d *runningDatabase) Stop() error {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	// At the deadline, fail the volume: each step below may wait on its flushes.
+	context.AfterFunc(ctx, func() { d.volume.fail(ErrClosed) })
+	defer cancel()
 	_ = d.postmaster.Process.Signal(syscall.SIGINT)
 	select {
 	case <-d.exited:
-	case <-time.After(shutdownTimeout):
+	case <-ctx.Done():
 		_ = d.postmaster.Process.Signal(syscall.SIGQUIT)
 		<-d.exited
 	}
 	unmountErr := unix.Unmount(mountPath, 0)
 	d.detach()
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
 	return errors.Join(unmountErr, <-d.detached, d.volume.Close(ctx))
 }
 

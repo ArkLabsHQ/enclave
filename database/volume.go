@@ -136,6 +136,10 @@ func Open(
 	if options.MaxUnprotectedAge <= options.CheckpointInterval {
 		return nil, errors.New("the maximum unprotected age must exceed the checkpoint interval")
 	}
+	// With less than one page, locate would load and evict the same page forever.
+	if options.TagCacheSize < blockSize {
+		return nil, fmt.Errorf("the tag cache must be at least %d bytes", blockSize)
+	}
 	keys, err := deriveVolumeKeys(options)
 	if err != nil {
 		return nil, err

@@ -132,7 +132,8 @@ the next start waits up to the maximum unprotected age.
 
 ```sh
 cd database && go test -race ./...
-nix build .#checks.x86_64-linux.database-enclave    # the sandbox image in Firecracker
+nix build .#checks.x86_64-linux.database-enclave        # the sandbox image in Firecracker
+nix build .#checks.x86_64-linux.database-enclave-async  # the same, with io_engine "Async"
 ```
 
 The unit tests cut the power at random points on a simulated disk that drops,

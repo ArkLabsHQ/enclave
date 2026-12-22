@@ -168,6 +168,14 @@
               commonEifEnv
               ;
           };
+          database-enclave-async = import ./nix/tests/database-enclave.nix {
+            inherit pkgs self;
+            inherit (import ./nix/tests { inherit pkgs system self previous-release; })
+              awsNode
+              commonEifEnv
+              ;
+            ioEngine = "Async";
+          };
         }
       );
 

@@ -6,6 +6,8 @@
   self,
   awsNode,
   commonEifEnv,
+  # Firecracker's disk engine: "Sync", or "Async" through io_uring.
+  ioEngine ? "Sync",
 }:
 let
   image = self.lib.buildDatabaseImage {
@@ -59,6 +61,7 @@ let
           is_read_only = false;
           # The default ignores flushes, and a power cut loses commits.
           cache_type = "Writeback";
+          io_engine = ioEngine;
         }
       ];
       network-interfaces = [

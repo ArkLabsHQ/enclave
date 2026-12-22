@@ -100,6 +100,26 @@ with subtest("a sandbox killed under load loses nothing it acknowledged"):
     start()
     assert check_rows() > 20
 
+with subtest("a power cut on the host loses nothing the sandbox acknowledged"):
+    # Only what the sandbox writes from here on is at risk.
+    host.succeed("sync")
+    host.succeed(
+        "systemd-run --unit power-cut-load "
+        "pgbench -h 192.168.127.2 -U postgres -n -c 4 -T 600 postgres"
+    )
+    # The driver outlives the host, so it knows which rows were acknowledged.
+    first_row = int(sql("select max(n) from acknowledged")) + 1
+    rows_before_cut = range(first_row, first_row + 50)
+    for n in rows_before_cut:
+        sql(f"insert into acknowledged values ({n})")
+    host.crash()
+    host.start()
+    host.wait_for_unit("mock-imds.service")
+    start()
+    survived = int(sql(f"select count(*) from acknowledged where n >= {first_row}"))
+    assert survived == len(rows_before_cut), f"{survived} of {len(rows_before_cut)} rows survived"
+    check_rows()
+
 with subtest("writes wait while S3 is unreachable"):
     block = "FORWARD -p tcp --dport 4566 -j DROP"
     host.succeed(f"iptables -I {block}")

@@ -1,4 +1,4 @@
-package main
+package database
 
 import (
 	"bytes"
@@ -62,15 +62,15 @@ func TestRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bucket := &versionedBucket{versions: map[string][]objectVersion{
-				checkpointKey(7): tc.versions,
-				checkpointKey(8): {locked("another number")},
+				checkpointObjectKey(7): tc.versions,
+				checkpointObjectKey(8): {locked("another number")},
 			}}
 			store := s3CheckpointStore{s3: bucket, bucket: "locked", retention: day}
 			stored, err := store.Read(t.Context(), 7)
 			got := readOutcome{failed: err != nil}
 			if err == nil {
-				for _, sealed := range stored {
-					got.bodies = append(got.bodies, string(sealed))
+				for _, storedCheckpoint := range stored {
+					got.bodies = append(got.bodies, string(storedCheckpoint.Sealed))
 				}
 			}
 			require.Equal(t, tc.want, got)
@@ -93,7 +93,8 @@ func TestPublishThenList(t *testing.T) {
 		require.Error(t, store.Publish(t.Context(), number, []byte("second writer")))
 		stored, err := store.Read(t.Context(), number)
 		require.NoError(t, err)
-		require.Equal(t, [][]byte{sealed}, stored)
+		require.Equal(t,
+			[]StoredCheckpoint{{Sealed: sealed, PublishedAt: publishedAt}}, stored)
 	}
 	var numbers []uint64
 	for number, err := range store.Numbers(t.Context()) {

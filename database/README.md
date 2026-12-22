@@ -7,10 +7,8 @@ the volume refuses to open.
 This is a proof of concept. Applications cannot connect to the database yet, and
 the data is not encrypted.
 
-| Program | Purpose |
-|---|---|
-| `cmd/database` | PostgreSQL in a Nitro Sandbox, with its key from KMS and its checkpoints in S3 |
-| `cmd/authblk` | The volume alone on ordinary Linux, with a directory in place of S3. For tests and benchmarks; it protects nothing from a real host |
+The program is `cmd/database`: PostgreSQL in a Nitro Sandbox, with its key from KMS
+and its checkpoints in S3.
 
 ## How it works
 
@@ -41,9 +39,11 @@ one secret and the database's ID, so another database's disk never verifies.
 
 **One writer:** checkpoints are numbered one by one, and only one writer can
 publish each number. A new writer claims the next number, waits until the old one
-must have stopped acknowledging writes, then replays the log. The wait is skipped
-after a clean shutdown. A writer whose disk does not match the latest checkpoint
-refuses to start before it claims anything, so it cannot stop a healthy one.
+must have stopped acknowledging writes, then replays the log. The wait is counted
+from the old writer's last checkpoint, by the store's own timestamps, so a writer
+that starts 65 s after it (the 60 s plus a 5 s margin) does not wait. A writer whose
+disk does not match the latest checkpoint refuses to start before it claims anything,
+so it cannot stop a healthy one.
 
 ## What the host can and cannot do
 
@@ -128,33 +128,10 @@ on `<bucket>/database-checkpoint/*` in its state bucket.
 **Stopping:** the host can only kill a sandbox. Nothing acknowledged is lost, but
 the next start waits up to the maximum unprotected age.
 
-## The volume on ordinary Linux
-
-Needs root, the `nbd` kernel module and a spare disk. `format` erases the disk.
-
-```sh
-nix build .#authblk   # or: cd database && go build ./cmd/authblk
-head -c 32 /dev/urandom > key && mkdir checkpoints
-
-volume="-disk /dev/vdb -checkpoints checkpoints -key-file key -database example"
-authblk format $volume -volume-mib 10240
-authblk serve $volume -device /dev/nbd0 &
-mkfs.ext4 /dev/nbd0 && mount /dev/nbd0 /mnt
-```
-
-- Stop PostgreSQL and unmount before stopping `serve`, which then publishes a
-  final checkpoint.
-- `kill -USR1` makes `serve` print its counters as JSON.
-- `authblk scrub $volume` verifies every block, with `serve` stopped.
-- The disk must be larger than the volume, by whatever is overwritten within
-  `-max-unprotected-age`. If the spare space or the log fills, writes wait.
-
 ## Tests
 
 ```sh
 cd database && go test -race ./...
-nix build .#checks.x86_64-linux.database-postgres   # ext4, initdb, pgbench, tampering
-nix build .#checks.x86_64-linux.database-crash      # kills authblk, then the whole VM
 nix build .#checks.x86_64-linux.database-enclave    # the sandbox image in Firecracker
 ```
 
@@ -218,7 +195,7 @@ on the instance, outside any sandbox, with 4 CPUs and 2 GiB. Each ran once.
 
 ### Cost of the checkpoints
 
-**A checkpoint is 221 bytes, always**, fixed by its format (`Checkpoint.seal` in
+**A checkpoint is 220 bytes, always**, fixed by its format (`Checkpoint.seal` in
 `checkpoint.go`):
 
 | Part | Bytes |
@@ -231,9 +208,8 @@ on the instance, outside any sandbox, with 4 CPUs and 2 GiB. Each ran once.
 | Start of the commit log: writer ID, sequence, segment, segment size | 16 + 8 + 8 + 8 |
 | Block count, slot count | 8 + 8 |
 | Maximum unprotected age | 8 |
-| Released | 1 |
 | HMAC-SHA256 over all of the above | 32 |
-| **Total** | **221** |
+| **Total** | **220** |
 
 **Each checkpoint makes four S3 requests:** `PutObject` to write it, then
 `ListObjectVersions`, `GetObjectRetention` and `GetObject` to confirm that exactly
@@ -254,18 +230,18 @@ before tax:
 
 | After | Checkpoints | Data stored | Requests | Storage | Total |
 |---|---|---|---|---|---|
-| 1 year | 1,051,200 | 232 MB | $12.26 | $0.03 | **$12.29** |
-| 3 years | 3,153,600 | 697 MB | $36.77 | $0.31 | **$37.08** |
-| 5 years | 5,256,000 | 1.16 GB | $61.28 | $0.85 | **$62.14** |
-| 10 years | 10,512,000 | 2.32 GB | $122.57 | $3.42 | **$125.98** |
+| 1 year | 1,051,200 | 231 MB | $12.26 | $0.03 | **$12.29** |
+| 3 years | 3,153,600 | 694 MB | $36.77 | $0.31 | **$37.08** |
+| 5 years | 5,256,000 | 1.16 GB | $61.28 | $0.85 | **$62.13** |
+| 10 years | 10,512,000 | 2.31 GB | $122.57 | $3.40 | **$125.97** |
 
 - **Requests** = checkpoints × $0.0000117.
-- **Data stored** = checkpoints × 221 bytes, with 1 GB counted as 10⁹ bytes.
-- **Storage:** the data grows by 19.4 MB a month and each month is billed for what
-  is stored then, so after *m* months the cost is $0.0245 × 0.0194 × *m*² / 2.
+- **Data stored** = checkpoints × 220 bytes, with 1 GB counted as 10⁹ bytes.
+- **Storage:** the data grows by 19.3 MB a month and each month is billed for what
+  is stored then, so after *m* months the cost is $0.0245 × 0.0193 × *m*² / 2.
 - **Per-object overhead:** S3 may also bill each object's 40-byte key and metadata.
   Even at 1 KB per checkpoint, storage after 10 years would cost $15.45 instead of
-  $3.42.
+  $3.40.
 - **Not included:** requests at each start, retries after a failed checkpoint, extra
   checkpoints when heavy writing fills the commit log early, and NAT gateway charges.
 

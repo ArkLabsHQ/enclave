@@ -74,8 +74,9 @@
                 tags = [ "netgo" ];
               });
 
-              authblk = pkgs.buildGoModule {
-                pname = "authblk";
+              # The init of a PostgreSQL sandbox, see lib.buildDatabaseImage.
+              database = pkgs.buildGoModule {
+                pname = "database";
                 inherit version;
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
@@ -87,15 +88,9 @@
                   ];
                 };
                 modRoot = "database";
-                subPackages = [ "cmd/authblk" ];
+                subPackages = [ "cmd/database" ];
                 vendorHash = "sha256-GrBZYnYiuXti9wKzZ67w7PeuWr4L/Zrl8Jh2cipdNxg=";
                 env.CGO_ENABLED = "0";
-              };
-
-              # The init of a PostgreSQL sandbox, see lib.buildDatabaseImage.
-              database = self.packages.${system}.authblk.overrideAttrs {
-                pname = "database";
-                subPackages = [ "cmd/database" ];
               };
 
               # x86_64-linux only, like runtime: aarch64 EIFs measure correctly but
@@ -165,10 +160,6 @@
             previous-release
             ;
         }).checks
-        // (import ./nix/tests/database.nix {
-          inherit pkgs;
-          authblk = self.packages.${system}.authblk;
-        }).checks
         // {
           database-enclave = import ./nix/tests/database-enclave.nix {
             inherit pkgs self;
@@ -177,18 +168,6 @@
               commonEifEnv
               ;
           };
-        }
-      );
-
-      # nix build .#database-bench.10, for a 10 GiB database
-      legacyPackages = forSystems enclaveSystems (
-        { pkgs, system, ... }:
-        {
-          database-bench =
-            (import ./nix/tests/database.nix {
-              inherit pkgs;
-              authblk = self.packages.${system}.authblk;
-            }).benchmarks;
         }
       );
 

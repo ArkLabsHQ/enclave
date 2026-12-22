@@ -1,10 +1,6 @@
 package database
 
 import (
-	"context"
-	"os"
-	"slices"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -87,43 +83,4 @@ func TestLatestCheckpoint(t *testing.T) {
 			require.Equal(t, tc.want, outcome{latest: latest, refused: err != nil})
 		})
 	}
-}
-
-func TestDirectoryStoreGivesEachNumberToOneWriter(t *testing.T) {
-	store := NewDirectoryStore(t.TempDir())
-	var wait sync.WaitGroup
-	results := make([]error, 20)
-	for writer := range results {
-		wait.Go(func() {
-			results[writer] = store.Publish(context.Background(), 7, []byte{byte(writer)})
-		})
-	}
-	wait.Wait()
-
-	winner := slices.Index(results, nil)
-	require.NotEqual(t, -1, winner)
-	for writer, err := range results {
-		if writer != winner {
-			require.ErrorIs(t, err, os.ErrExist)
-		}
-	}
-	stored, err := store.Read(t.Context(), 7)
-	require.NoError(t, err)
-	require.Equal(t, [][]byte{{byte(winner)}}, stored)
-}
-
-func TestDirectoryStoreListsNewestFirst(t *testing.T) {
-	store := NewDirectoryStore(t.TempDir())
-	for _, number := range []uint64{9, 100, 10} {
-		require.NoError(t, store.Publish(t.Context(), number, []byte("sealed")))
-	}
-	var numbers []uint64
-	for number, err := range store.Numbers(t.Context()) {
-		require.NoError(t, err)
-		numbers = append(numbers, number)
-	}
-	require.Equal(t, []uint64{100, 10, 9}, numbers)
-	stored, err := store.Read(t.Context(), 11)
-	require.NoError(t, err)
-	require.Empty(t, stored)
 }

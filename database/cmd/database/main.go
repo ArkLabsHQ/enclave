@@ -19,6 +19,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/ArkLabsHQ/enclave/database"
 	"github.com/ArkLabsHQ/enclave/runtime"
 	"github.com/ArkLabsHQ/enclave/runtime/nitriding"
 )
@@ -37,9 +38,7 @@ const (
 	// metadataEndpoint is reached directly; the runtime's default is a vsock proxy.
 	metadataEndpoint = "http://169.254.169.254"
 
-	// databaseSecret is derived from the master seed, so an upgrade inherits it.
-	databaseSecret       = "DatabaseKey"
-	databaseSecretConfig = `[{"name":"` + databaseSecret + `","env_var":"DATABASE_KEY"}]`
+	databaseSecretConfig = `[{"name":"` + database.DatabaseSecret + `","env_var":"DATABASE_KEY"}]`
 )
 
 type systemMount struct {
@@ -56,8 +55,8 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) > 1 && args[0] == asPostgresCommand {
-		return becomePostgres(args[1:])
+	if len(args) > 1 && args[0] == database.AsPostgresCommand {
+		return database.BecomePostgres(args[1:])
 	}
 	if _, err := os.Stat("/proc/self"); errors.Is(err, fs.ErrNotExist) {
 		return prepareSystem()
@@ -71,7 +70,7 @@ func run(args []string) error {
 	cfg.EC2MetadataEndpoint = metadataEndpoint
 	// The runtime requires these names, but no child process reads them.
 	cfg.OtelEndpointEnv, cfg.OtelTokenEnv = "OTEL_ENDPOINT", "OTEL_TOKEN"
-	settings, err := loadSettings()
+	settings, err := database.LoadSettings()
 	if err != nil {
 		return err
 	}
@@ -83,7 +82,7 @@ func run(args []string) error {
 		Start: func(
 			ctx context.Context, state runtime.EstablishedState,
 		) (runtime.RunningApp, error) {
-			return startDatabase(ctx, settings, state)
+			return database.StartDatabase(ctx, settings, state)
 		},
 	})
 }
@@ -116,7 +115,9 @@ func prepareSystem() error {
 			return fmt.Errorf("load %s: %w", module, err)
 		}
 	}
-	for _, device := range []string{"/dev/nsm", "/dev/ptp0", diskPath, "/sys/class/net/eth0"} {
+	for _, device := range []string{
+		"/dev/nsm", "/dev/ptp0", database.DiskPath, "/sys/class/net/eth0",
+	} {
 		if err := waitForDevice(device); err != nil {
 			return err
 		}

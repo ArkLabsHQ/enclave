@@ -36,6 +36,9 @@ const (
 	diskParallelism = 32
 
 	checkpointRetryDelay = time.Second
+
+	// storeClockMargin allows for the store's clock when two of its times are compared.
+	storeClockMargin = 5 * time.Second
 )
 
 var (
@@ -68,8 +71,6 @@ type Options struct {
 	MaxUnprotectedAge time.Duration
 	// TagCacheSize is the memory in bytes for block tags.
 	TagCacheSize int
-	// SingleSync makes data and its commit record durable with one sync.
-	SingleSync bool
 }
 
 type volumeKeys struct {
@@ -86,43 +87,6 @@ type pendingCheckpoint struct {
 	firstTried time.Time
 }
 
-// Stats counts a volume's work since it was opened.
-type Stats struct {
-	HMACNanos            int64 `json:"hmac_ns"`
-	TreeNanos            int64 `json:"tree_ns"`
-	CommitNanos          int64 `json:"commit_ns"`
-	CheckpointNanos      int64 `json:"checkpoint_ns"`
-	RecoveryNanos        int64 `json:"recovery_ns"`
-	Flushes              int64 `json:"flushes"`
-	Commits              int64 `json:"commits"`
-	CommittedBlocks      int64 `json:"committed_blocks"`
-	RecoveredCommits     int64 `json:"recovered_commits"`
-	Checkpoints          int64 `json:"checkpoints"`
-	PartialWrites        int64 `json:"partial_writes"`
-	TagPageLoads         int64 `json:"tag_page_loads"`
-	RequestedWriteBytes  int64 `json:"requested_write_bytes"`
-	DataWriteBytes       int64 `json:"data_write_bytes"`
-	LogWriteBytes        int64 `json:"log_write_bytes"`
-	TreeWriteBytes       int64 `json:"tree_write_bytes"`
-	PeakSlotsUsed        int64 `json:"peak_slots_used"`
-	SlotCount            int64 `json:"slot_count"`
-	VolumeBlocks         int64 `json:"volume_blocks"`
-	IntegrityFailures    int64 `json:"integrity_failures"`
-	UnprotectedWaitNanos int64 `json:"unprotected_wait_ns"`
-}
-
-type volumeStats struct {
-	hmacNanos, treeNanos, commitNanos, checkpointNanos, recoveryNanos atomic.Int64
-
-	flushes, commits, committedBlocks, recoveredCommits, checkpoints atomic.Int64
-
-	partialWrites, tagPageLoads, requestedWriteBytes atomic.Int64
-
-	dataWriteBytes, logWriteBytes, treeWriteBytes atomic.Int64
-
-	peakSlotsUsed, integrityFailures, unprotectedWaitNanos atomic.Int64
-}
-
 // Volume is an authenticated block device. Its methods may be called
 // concurrently.
 type Volume struct {
@@ -132,20 +96,19 @@ type Volume struct {
 	keys       volumeKeys
 	checkpoint Checkpoint // claimed on opening, and never changed after
 	writer     [16]byte
-	stats      volumeStats
 
-	checkpointMu sync.Mutex // one checkpoint at a time
-	pending      *pendingCheckpoint
-	number       uint64 // of the last confirmed checkpoint
+	checkpointMu                sync.Mutex // one checkpoint at a time
+	pending                     *pendingCheckpoint
+	latestConfirmedCheckpointID uint64
 
 	flushMu      sync.Mutex // one flush at a time
 	commitBuffer []byte
-	recordBuffer []byte
 
 	commitMu     sync.Mutex // everything a commit changes
 	slots        *slotAllocator
 	nextSequence uint64
-	nextRecord   logPosition
+	nextSegment  uint64 // where the next commit record goes: its segment,
+	nextOffset   uint64 // and its offset within that segment
 
 	mu             sync.RWMutex // everything a read looks at
 	tree           *tagTree
@@ -159,6 +122,69 @@ type Volume struct {
 	checkpointWanted chan struct{}
 	stopCheckpoints  context.CancelFunc
 	checkpointsDone  chan struct{}
+}
+
+// Open takes over a volume and recovers every acknowledged write. It claims the
+// next checkpoint first, waits until the previous writer must have stopped, and
+// only then reads that writer's last commits.
+func Open(
+	ctx context.Context, disk Disk, store CheckpointStore, options Options,
+) (*Volume, error) {
+	if options.CheckpointInterval <= 0 {
+		return nil, errors.New("the checkpoint interval must be positive")
+	}
+	if options.MaxUnprotectedAge <= options.CheckpointInterval {
+		return nil, errors.New("the maximum unprotected age must exceed the checkpoint interval")
+	}
+	keys, err := deriveVolumeKeys(options)
+	if err != nil {
+		return nil, err
+	}
+	v := &Volume{
+		disk: disk, store: store, options: options, keys: keys, writer: newWriterID(),
+		commitBuffer:     alignedBuffer(maxCommitEntries * blockSize),
+		buffered:         make(map[uint64][]byte),
+		stateChanged:     make(chan struct{}),
+		checkpointWanted: make(chan struct{}, 1),
+		checkpointsDone:  make(chan struct{}),
+	}
+	// Nothing has changed yet: taking the next checkpoint number stops the previous writer.
+	previousCheckpoint, successorCheckpoint, err := v.takeOver(ctx)
+	if err != nil {
+		return nil, err
+	}
+	takenOverAt := time.Now()
+	v.checkpoint = successorCheckpoint
+	v.latestConfirmedCheckpointID = successorCheckpoint.CheckpointID
+
+	if err := v.loadTree(successorCheckpoint); err != nil {
+		return nil, fmt.Errorf("load the tree of checkpoint %d: %w",
+			previousCheckpoint.CheckpointID, err)
+	}
+	timeLeft, err := v.previousWriterTimeLeft(ctx, previousCheckpoint, successorCheckpoint)
+	if err != nil {
+		return nil, err
+	}
+	wait := time.Until(takenOverAt.Add(timeLeft))
+	slog.Info("waiting for the previous writer to stop", "wait", wait)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(wait):
+	}
+
+	if err := v.replayCommitLog(successorCheckpoint); err != nil {
+		return nil, fmt.Errorf("replay commits after checkpoint %d: %w",
+			previousCheckpoint.CheckpointID, err)
+	}
+	if err := v.Checkpoint(ctx); err != nil {
+		return nil, err
+	}
+
+	background, stop := context.WithCancel(context.WithoutCancel(ctx))
+	v.stopCheckpoints = stop
+	go v.runCheckpoints(background)
+	return v, nil
 }
 
 // Size returns the volume's size in bytes.
@@ -189,7 +215,6 @@ func (v *Volume) WriteAt(p []byte, offset int64) (int, error) {
 	if err := v.checkRequest(len(p), offset); err != nil {
 		return 0, err
 	}
-	v.stats.requestedWriteBytes.Add(int64(len(p)))
 	for done := 0; done < len(p); {
 		position := uint64(offset) + uint64(done)
 		within := int(position % blockSize)
@@ -213,7 +238,6 @@ func (v *Volume) WriteAt(p []byte, offset int64) (int, error) {
 // Flush returns once every completed write is durable and the volume was
 // protected by a recent enough checkpoint.
 func (v *Volume) Flush() error {
-	v.stats.flushes.Add(1)
 	if err := v.commitBuffered(); err != nil {
 		return err
 	}
@@ -228,11 +252,11 @@ func (v *Volume) Checkpoint(ctx context.Context) error {
 	if err := v.failureReason(); err != nil {
 		return err
 	}
-	return v.publishNext(ctx, false)
+	return v.publishNext(ctx)
 }
 
-// Close commits what is buffered and publishes a checkpoint that lets the next
-// writer start at once. If ctx ends first, the next writer has to wait.
+// Close commits what is buffered and publishes a final checkpoint, so that the
+// host cannot drop any commit while the volume is closed.
 func (v *Volume) Close(ctx context.Context) error {
 	giveUp := context.AfterFunc(ctx, func() { v.fail(ErrClosed) })
 	defer giveUp()
@@ -246,7 +270,7 @@ func (v *Volume) Close(ctx context.Context) error {
 
 	v.checkpointMu.Lock()
 	defer v.checkpointMu.Unlock()
-	// Nothing may be acknowledged once the released checkpoint exists.
+	// Nothing may be acknowledged after the final checkpoint.
 	v.flushMu.Lock()
 	defer v.flushMu.Unlock()
 	if err := v.failureReason(); err != nil {
@@ -254,11 +278,11 @@ func (v *Volume) Close(ctx context.Context) error {
 	}
 	v.fail(ErrClosed)
 	if v.pending != nil {
-		if err := v.publishNext(ctx, false); err != nil {
+		if err := v.publishNext(ctx); err != nil {
 			return err
 		}
 	}
-	return v.publishNext(ctx, true)
+	return v.publishNext(ctx)
 }
 
 // Wait blocks until the volume has stopped for good, and returns the reason.
@@ -302,33 +326,6 @@ func (v *Volume) Scrub(ctx context.Context) (uint64, error) {
 	return written.Load(), ctx.Err()
 }
 
-// Stats returns the volume's counters.
-func (v *Volume) Stats() Stats {
-	return Stats{
-		HMACNanos:            v.stats.hmacNanos.Load(),
-		TreeNanos:            v.stats.treeNanos.Load(),
-		CommitNanos:          v.stats.commitNanos.Load(),
-		CheckpointNanos:      v.stats.checkpointNanos.Load(),
-		RecoveryNanos:        v.stats.recoveryNanos.Load(),
-		Flushes:              v.stats.flushes.Load(),
-		Commits:              v.stats.commits.Load(),
-		CommittedBlocks:      v.stats.committedBlocks.Load(),
-		RecoveredCommits:     v.stats.recoveredCommits.Load(),
-		Checkpoints:          v.stats.checkpoints.Load(),
-		PartialWrites:        v.stats.partialWrites.Load(),
-		TagPageLoads:         v.stats.tagPageLoads.Load(),
-		RequestedWriteBytes:  v.stats.requestedWriteBytes.Load(),
-		DataWriteBytes:       v.stats.dataWriteBytes.Load(),
-		LogWriteBytes:        v.stats.logWriteBytes.Load(),
-		TreeWriteBytes:       v.stats.treeWriteBytes.Load(),
-		PeakSlotsUsed:        v.stats.peakSlotsUsed.Load(),
-		SlotCount:            int64(v.checkpoint.SlotCount),
-		VolumeBlocks:         int64(v.checkpoint.BlockCount),
-		IntegrityFailures:    v.stats.integrityFailures.Load(),
-		UnprotectedWaitNanos: v.stats.unprotectedWaitNanos.Load(),
-	}
-}
-
 func (v *Volume) checkRequest(length int, offset int64) error {
 	if err := v.failureReason(); err != nil {
 		return err
@@ -351,7 +348,6 @@ func (v *Volume) writeBlock(block uint64, within int, p []byte) error {
 
 	contents := alignedBuffer(blockSize)
 	if len(p) < blockSize {
-		v.stats.partialWrites.Add(1)
 		if err := v.readBlocks(block, contents); err != nil {
 			return err
 		}
@@ -400,7 +396,7 @@ func (v *Volume) readRun(first uint64, run []blockLocation, dst []byte) error {
 	if !v.checkpoint.holdsSlot(run[len(run)-1].slot) {
 		return v.integrityFailure("block %d points outside the disk", first)
 	}
-	if _, err := v.disk.ReadAt(dst, v.checkpoint.CommitLog.slotOffset(run[0].slot)); err != nil {
+	if _, err := v.disk.ReadAt(dst, v.checkpoint.slotOffset(run[0].slot)); err != nil {
 		return fmt.Errorf("read block %d: %w", first, err)
 	}
 	for i, location := range run {
@@ -429,7 +425,6 @@ func (v *Volume) rereadMoved(block uint64, stale blockLocation, dst []byte) erro
 }
 
 func (v *Volume) integrityFailure(format string, args ...any) error {
-	v.stats.integrityFailures.Add(1)
 	err := fmt.Errorf("%w: "+format, append([]any{ErrIntegrity}, args...)...)
 	slog.Error("rejected disk contents", "error", err)
 	return err
@@ -437,6 +432,7 @@ func (v *Volume) integrityFailure(format string, args ...any) error {
 
 // locate finds a block's latest contents, loading its tag page if needed.
 func (v *Volume) locate(block uint64) (blockLocation, error) {
+	position := nodePosition{index: block / treeFanout}
 	v.mu.RLock()
 	for _, inMemory := range []map[uint64][]byte{v.buffered, v.committing} {
 		if contents, ok := inMemory[block]; ok {
@@ -444,54 +440,38 @@ func (v *Volume) locate(block uint64) (blockLocation, error) {
 			return blockLocation{contents: contents}, nil
 		}
 	}
-	page, cached := v.tree.page(block / treeFanout)
+	page, cached := v.tree.page(position.index)
+	tag, slot := v.tree.reference(position)
 	v.mu.RUnlock()
-	if !cached {
-		// Start over: the block may have been written or committed meanwhile.
-		if err := v.loadTagPage(block / treeFanout); err != nil {
-			return blockLocation{}, err
-		}
-		return v.locate(block)
+	if cached {
+		child := block % treeFanout
+		return blockLocation{tag: page.tags[child], slot: page.slots[child]}, nil
 	}
-	child := block % treeFanout
-	return blockLocation{tag: page.tags[child], slot: page.slots[child]}, nil
-}
 
-// loadTagPage reads a level 0 node into the cache.
-func (v *Volume) loadTagPage(index uint64) error {
-	position := nodePosition{index: index}
-	for {
-		v.mu.RLock()
-		tag, slot := v.tree.reference(position)
-		v.mu.RUnlock()
-		page, readErr := v.readNode(position, tag, slot)
-
-		v.mu.Lock()
-		if v.tree.levels[0][index] != nil {
+	page, readErr := v.readNode(position, tag, slot)
+	v.mu.Lock()
+	currentTag, currentSlot := v.tree.reference(position)
+	// The read counts only if the node is neither cached nor replaced meanwhile.
+	if v.tree.levels[0][position.index] == nil && currentTag == tag && currentSlot == slot {
+		if readErr != nil {
 			v.mu.Unlock()
-			return nil
+			return blockLocation{}, readErr
 		}
-		currentTag, currentSlot := v.tree.reference(position)
-		if currentTag == tag && currentSlot == slot {
-			if readErr == nil {
-				v.tree.put(position, page)
-				v.tree.evict()
-			}
-			v.mu.Unlock()
-			return readErr
-		}
-		v.mu.Unlock()
+		v.tree.put(position, page)
+		v.tree.evict()
 	}
+	v.mu.Unlock()
+	// Start over: the block may have been written or committed meanwhile.
+	return v.locate(block)
 }
 
 // readNode reads a node and checks it against the tag its parent holds.
 func (v *Volume) readNode(position nodePosition, tag blockTag, slot uint64) (*treeNode, error) {
-	v.stats.tagPageLoads.Add(1)
 	if !v.checkpoint.holdsSlot(slot) {
 		return nil, fmt.Errorf("%w: tree node %v points outside the disk", ErrIntegrity, position)
 	}
 	encoded := alignedBuffer(blockSize)
-	if _, err := v.disk.ReadAt(encoded, v.checkpoint.CommitLog.slotOffset(slot)); err != nil {
+	if _, err := v.disk.ReadAt(encoded, v.checkpoint.slotOffset(slot)); err != nil {
 		return nil, fmt.Errorf("read tree node: %w", err)
 	}
 	node := decodeTreeNode(encoded)
@@ -503,7 +483,6 @@ func (v *Volume) readNode(position nodePosition, tag blockTag, slot uint64) (*tr
 
 // blockTag returns HMAC-SHA256(block key, index || contents).
 func (v *Volume) blockTag(block uint64, contents []byte) blockTag {
-	start := time.Now()
 	mac := v.keys.blockMACs.Get().(hash.Hash)
 	mac.Reset()
 	var index [8]byte
@@ -513,7 +492,6 @@ func (v *Volume) blockTag(block uint64, contents []byte) blockTag {
 	var tag blockTag
 	mac.Sum(tag[:0])
 	v.keys.blockMACs.Put(mac)
-	v.stats.hmacNanos.Add(int64(time.Since(start)))
 	return tag
 }
 
@@ -534,9 +512,8 @@ func (v *Volume) commitBuffered() error {
 	v.committing, v.buffered = v.buffered, make(map[uint64][]byte)
 	v.mu.Unlock()
 
-	start := time.Now()
 	blocks := slices.Sorted(maps.Keys(v.committing))
-	for batch := range slices.Chunk(blocks, maxCommitBlocks) {
+	for batch := range slices.Chunk(blocks, maxCommitEntries) {
 		if err := v.commit(batch); err != nil {
 			v.fail(err)
 			return err
@@ -545,7 +522,6 @@ func (v *Volume) commitBuffered() error {
 	v.mu.Lock()
 	v.committing = nil
 	v.mu.Unlock()
-	v.stats.commitNanos.Add(int64(time.Since(start)))
 	return nil
 }
 
@@ -555,17 +531,12 @@ func (v *Volume) commit(blocks []uint64) error {
 	var tagging errgroup.Group
 	tagging.SetLimit(diskParallelism)
 	for i, block := range blocks {
-		prepare := func() error {
+		tagging.Go(func() error {
 			contents := v.committing[block]
 			copy(v.commitBuffer[i*blockSize:], contents)
 			entries[i] = commitEntry{block: block, tag: v.blockTag(block, contents)}
 			return nil
-		}
-		if len(blocks) == 1 {
-			_ = prepare()
-			break
-		}
-		tagging.Go(prepare)
+		})
 	}
 	_ = tagging.Wait()
 
@@ -577,90 +548,43 @@ func (v *Volume) commit(blocks []uint64) error {
 	for i, slot := range v.slots.allocate(len(entries)) {
 		entries[i].slot = slot
 	}
-	v.recordSlotUse()
 	if err := v.writeData(entries); err != nil {
 		return fmt.Errorf("write blocks: %w", err)
 	}
-	if !v.options.SingleSync {
-		if err := v.disk.Sync(); err != nil {
-			return fmt.Errorf("sync blocks: %w", err)
-		}
-	}
 
-	pages, err := v.tagPages(entries)
+	staged, err := v.tree.stage(entries, v.readNode)
 	if err != nil {
 		return err
 	}
-	start := time.Now()
-	staged := v.tree.stage(entries, pages)
-	v.stats.treeNanos.Add(int64(time.Since(start)))
 
-	encoded := v.recordBuffer[:commitRecordSize(len(entries))]
-	commitRecord{
-		writer: v.writer, sequence: v.nextSequence, root: staged.root, entries: entries,
-	}.encode(v.keys.commit, encoded)
-	position := v.checkpoint.CommitLog.logOffset(v.nextRecord.segment, v.nextRecord.offset)
+	encoded := encodeCommitRecord(v.keys.commit, commitRecord{
+		writer: v.writer, sequence: v.nextSequence, merkleRoot: staged.root, entries: entries,
+	})
+	position := v.checkpoint.CommitLog.logOffset(v.nextSegment, v.nextOffset)
 	if _, err := v.disk.WriteAt(encoded, position); err != nil {
 		return fmt.Errorf("write commit record: %w", err)
 	}
+	// This one sync makes the blocks and their record durable.
 	if err := v.disk.Sync(); err != nil {
 		return fmt.Errorf("sync commit record: %w", err)
 	}
-	v.nextRecord.offset += uint64(len(encoded))
+	v.nextOffset += uint64(len(encoded))
 	v.nextSequence++
-	v.apply(entries, pages, staged)
-
-	v.stats.commits.Add(1)
-	v.stats.committedBlocks.Add(int64(len(entries)))
-	v.stats.dataWriteBytes.Add(int64(len(entries) * blockSize))
-	v.stats.logWriteBytes.Add(int64(len(encoded)))
+	v.commitToTree(staged)
 	return nil
 }
 
-// apply makes a durable commit visible and releases the slots it replaced.
-func (v *Volume) apply(
-	entries []commitEntry, pages map[uint64]*treeNode, staged stagedCommit,
-) {
+// commitToTree makes a durable commit visible and releases the slots it replaced.
+func (v *Volume) commitToTree(staged stagedTree) {
 	v.mu.Lock()
-	v.tree.install(staged)
+	v.tree.promoteStagedTree(staged)
 	v.tree.evict()
 	v.mu.Unlock()
-	for _, entry := range entries {
-		replaced := pages[entry.block/treeFanout].slots[entry.block%treeFanout]
+	for _, replaced := range staged.replacedSlots {
 		if v.checkpoint.holdsSlot(replaced) {
 			v.slots.release(replaced)
 		}
 	}
-}
-
-// tagPages returns the current level 0 node of every entry.
-func (v *Volume) tagPages(entries []commitEntry) (map[uint64]*treeNode, error) {
-	var mu sync.Mutex
-	pages := make(map[uint64]*treeNode)
-	for _, entry := range entries {
-		pages[entry.block/treeFanout] = nil
-	}
-	var loads errgroup.Group
-	loads.SetLimit(diskParallelism)
-	for _, index := range slices.Collect(maps.Keys(pages)) {
-		loads.Go(func() error {
-			for {
-				v.mu.RLock()
-				page, cached := v.tree.page(index)
-				v.mu.RUnlock()
-				if cached {
-					mu.Lock()
-					defer mu.Unlock()
-					pages[index] = page
-					return nil
-				}
-				if err := v.loadTagPage(index); err != nil {
-					return err
-				}
-			}
-		})
-	}
-	return pages, loads.Wait()
 }
 
 // writeData writes the commit buffer to the entries' slots, one request for
@@ -675,7 +599,7 @@ func (v *Volume) writeData(entries []commitEntry) error {
 		}
 		run, slot := v.commitBuffer[start*blockSize:end*blockSize], entries[start].slot
 		writes.Go(func() error {
-			_, err := v.disk.WriteAt(run, v.checkpoint.CommitLog.slotOffset(slot))
+			_, err := v.disk.WriteAt(run, v.checkpoint.slotOffset(slot))
 			return err
 		})
 		start = end
@@ -693,7 +617,7 @@ func (v *Volume) awaitRoom(blocks []uint64) error {
 			return err
 		}
 		protected := v.protected()
-		recordEnd := v.nextRecord.offset + commitRecordSize(len(blocks))
+		recordEnd := v.nextOffset + commitRecordSize(len(blocks))
 		logRoom := recordEnd <= v.checkpoint.CommitLog.SegmentSize
 		slotsNeeded := len(blocks) + v.tree.unsavedAfter(blocks)
 		slotRoom := uint64(slotsNeeded) <= v.slots.freeCount
@@ -710,14 +634,12 @@ func (v *Volume) awaitRoom(blocks []uint64) error {
 // awaitProtection waits while the last confirmed checkpoint is too old. It waits
 // rather than fail because PostgreSQL panics when a WAL flush fails.
 func (v *Volume) awaitProtection() error {
-	start := time.Now()
 	for {
 		changed, err := v.watchState()
 		if err != nil {
 			return err
 		}
 		if v.protected() {
-			v.stats.unprotectedWaitNanos.Add(int64(time.Since(start)))
 			return nil
 		}
 		v.requestCheckpoint()
@@ -799,10 +721,9 @@ func (v *Volume) runCheckpoints(ctx context.Context) {
 
 // publishNext publishes the pending checkpoint, sealing a new one if there is
 // none. The caller holds checkpointMu.
-func (v *Volume) publishNext(ctx context.Context, released bool) error {
-	start := time.Now()
+func (v *Volume) publishNext(ctx context.Context) error {
 	if v.pending == nil {
-		v.sealCheckpoint(released)
+		v.sealCheckpoint()
 	}
 	if err := v.writeNodes(v.pending.images); err != nil {
 		err = fmt.Errorf("save tree: %w", err)
@@ -827,14 +748,12 @@ func (v *Volume) publishNext(ctx context.Context, released bool) error {
 		return err
 	}
 	v.confirmCheckpoint()
-	v.stats.checkpoints.Add(1)
-	v.stats.checkpointNanos.Add(int64(time.Since(start)))
 	return nil
 }
 
 // sealCheckpoint fixes the state to publish. Later commits go to the other log
 // segment, which is free because no earlier checkpoint is pending.
-func (v *Volume) sealCheckpoint(released bool) {
+func (v *Volume) sealCheckpoint() {
 	v.commitMu.Lock()
 	defer v.commitMu.Unlock()
 	v.mu.Lock()
@@ -846,26 +765,24 @@ func (v *Volume) sealCheckpoint(released bool) {
 		}
 	}
 	v.slots.hold()
-	v.recordSlotUse()
-	v.nextRecord = logPosition{segment: v.nextRecord.segment ^ 1}
+	v.nextSegment, v.nextOffset = v.nextSegment^1, 0
 	v.pending = &pendingCheckpoint{
 		images: images,
 		checkpoint: Checkpoint{
 			DatabaseID:   v.options.DatabaseID,
-			CheckpointID: v.number + 1,
+			CheckpointID: v.latestConfirmedCheckpointID + 1,
 			WriterID:     v.writer,
 			MerkleRoot:   v.tree.root,
 			RootSlot:     v.tree.rootSlot,
 			CommitLog: CommitLog{
 				WriterID:    v.writer,
 				Sequence:    v.nextSequence,
-				Segment:     v.nextRecord.segment,
+				Segment:     v.nextSegment,
 				SegmentSize: v.checkpoint.CommitLog.SegmentSize,
 			},
 			BlockCount:        v.checkpoint.BlockCount,
 			SlotCount:         v.checkpoint.SlotCount,
 			MaxUnprotectedAge: v.options.MaxUnprotectedAge,
-			Released:          released,
 		},
 	}
 }
@@ -879,7 +796,7 @@ func (v *Volume) confirmCheckpoint() {
 	v.slots.releaseOldest()
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.number = v.pending.checkpoint.CheckpointID
+	v.latestConfirmedCheckpointID = v.pending.checkpoint.CheckpointID
 	v.protectedSince = v.pending.firstTried
 	v.pending = nil
 	v.announceChange()
@@ -895,22 +812,220 @@ func (v *Volume) writeNodes(images []nodeImage) error {
 		writes.Go(func() error {
 			encoded := alignedBuffer(blockSize)
 			image.node.encode(encoded)
-			_, err := v.disk.WriteAt(encoded, v.checkpoint.CommitLog.slotOffset(image.slot))
+			_, err := v.disk.WriteAt(encoded, v.checkpoint.slotOffset(image.slot))
 			return err
 		})
 	}
 	if err := writes.Wait(); err != nil {
 		return err
 	}
-	v.stats.treeWriteBytes.Add(int64(len(images) * blockSize))
 	return v.disk.Sync()
 }
 
-func (v *Volume) recordSlotUse() {
-	used := int64(v.checkpoint.SlotCount - v.slots.freeCount)
-	if used > v.stats.peakSlotsUsed.Load() {
-		v.stats.peakSlotsUsed.Store(used)
+// takeOver publishes the latest checkpoint again under the next number, which stops
+// its writer from publishing any more. If that writer gets there first, takeOver
+// starts over from the checkpoint it published.
+func (v *Volume) takeOver(
+	ctx context.Context,
+) (previousCheckpoint, successorCheckpoint Checkpoint, err error) {
+	for {
+		previousCheckpoint, err = v.latestOnThisDisk(ctx)
+		if err != nil {
+			return Checkpoint{}, Checkpoint{}, err
+		}
+		successorCheckpoint = previousCheckpoint
+		successorCheckpoint.CheckpointID++
+		successorCheckpoint.WriterID = v.writer
+		// The writer before may still be running if this start fails.
+		successorCheckpoint.MaxUnprotectedAge = max(
+			v.options.MaxUnprotectedAge, previousCheckpoint.MaxUnprotectedAge)
+		err = successorCheckpoint.publish(ctx, v.store, v.keys.checkpoint)
+		if errors.Is(err, ErrSuperseded) {
+			continue
+		}
+		return previousCheckpoint, successorCheckpoint, err
 	}
+}
+
+// latestOnThisDisk returns the latest checkpoint once the disk is seen to hold
+// its root. Claiming with the wrong disk would stop a healthy writer for nothing.
+func (v *Volume) latestOnThisDisk(ctx context.Context) (Checkpoint, error) {
+	latest, err := latestCheckpoint(ctx, v.store, v.keys.checkpoint, v.options.DatabaseID)
+	if err != nil {
+		return Checkpoint{}, err
+	}
+	for {
+		wrongDisk := v.holdsRoot(latest)
+		if wrongDisk == nil {
+			return latest, nil
+		}
+		// A running writer may have moved its root, so look for a newer checkpoint.
+		newer, err := latestCheckpoint(ctx, v.store, v.keys.checkpoint, v.options.DatabaseID)
+		if err != nil {
+			return Checkpoint{}, err
+		}
+		if newer.CheckpointID == latest.CheckpointID {
+			return Checkpoint{}, wrongDisk
+		}
+		latest = newer
+	}
+}
+
+// holdsRoot fails unless the disk has the root of the checkpoint's tree.
+func (v *Volume) holdsRoot(checkpoint Checkpoint) error {
+	if checkpoint.MerkleRoot == (blockTag{}) {
+		return nil
+	}
+	v.checkpoint = checkpoint
+	root, rootSlot := checkpoint.MerkleRoot, checkpoint.RootSlot
+	tree := newTagTree(checkpoint, 1, &v.mu)
+	if _, err := v.readNode(tree.top(), root, rootSlot); err != nil {
+		return fmt.Errorf("the disk does not match checkpoint %d: %w", checkpoint.CheckpointID, err)
+	}
+	return nil
+}
+
+// loadTree verifies the whole tree and works out which slots it uses.
+func (v *Volume) loadTree(successorCheckpoint Checkpoint) error {
+	v.tree = newTagTree(successorCheckpoint, v.options.TagCacheSize/blockSize, &v.mu)
+	var mu sync.Mutex
+	live := newSlotSet(successorCheckpoint.SlotCount)
+	for level := v.tree.top().level; level >= 0; level-- {
+		var loads errgroup.Group
+		loads.SetLimit(diskParallelism)
+		for index := range uint64(len(v.tree.levels[level])) {
+			position := nodePosition{level: level, index: index}
+			loads.Go(func() error {
+				v.mu.RLock()
+				tag, slot := v.tree.reference(position)
+				v.mu.RUnlock()
+				if tag == (blockTag{}) {
+					return nil
+				}
+				node, err := v.readNode(position, tag, slot)
+				if err != nil {
+					return err
+				}
+				v.mu.Lock()
+				v.tree.put(position, node)
+				v.tree.evict()
+				v.mu.Unlock()
+
+				mu.Lock()
+				defer mu.Unlock()
+				if level > 0 {
+					return v.claimSlots(live, slot)
+				}
+				return v.claimSlots(live, append(node.writtenSlots(), slot)...)
+			})
+		}
+		if err := loads.Wait(); err != nil {
+			return err
+		}
+	}
+	v.slots = newSlotAllocator(successorCheckpoint.SlotCount, live)
+	return nil
+}
+
+// claimSlots adds slots to live. No slot can belong to two blocks or nodes.
+func (v *Volume) claimSlots(live slotSet, slots ...uint64) error {
+	for _, slot := range slots {
+		if !v.checkpoint.holdsSlot(slot) {
+			return fmt.Errorf("%w: slot %d is outside the disk", ErrIntegrity, slot)
+		}
+		if live.contains(slot) {
+			return fmt.Errorf("%w: slot %d is used twice", ErrIntegrity, slot)
+		}
+		live.add(slot)
+	}
+	return nil
+}
+
+// previousWriterTimeLeft returns how long after the claim the previous writer may
+// still acknowledge writes: until MaxUnprotectedAge after its last checkpoint.
+// Both times are the store's, so the sandboxes' clocks are never compared.
+func (v *Volume) previousWriterTimeLeft(
+	ctx context.Context, previousCheckpoint, successorCheckpoint Checkpoint,
+) (time.Duration, error) {
+	previousTimes, err := previousCheckpoint.publishTimes(ctx, v.store, v.keys.checkpoint)
+	if err != nil {
+		return 0, err
+	}
+	claimTimes, err := successorCheckpoint.publishTimes(ctx, v.store, v.keys.checkpoint)
+	if err != nil {
+		return 0, err
+	}
+	// The host can store copies dated earlier or later, so the pair that waits
+	// longest counts: the latest previous checkpoint and the earliest claim.
+	previousAt, claimAt := previousTimes[len(previousTimes)-1], claimTimes[0]
+	timeLeft := previousCheckpoint.MaxUnprotectedAge - claimAt.Sub(previousAt) + storeClockMargin
+	// Waiting the whole age from the claim is always enough.
+	if timeLeft > previousCheckpoint.MaxUnprotectedAge {
+		timeLeft = previousCheckpoint.MaxUnprotectedAge
+	}
+	return timeLeft, nil
+}
+
+// replayCommitLog applies the commits made after the claimed checkpoint.
+func (v *Volume) replayCommitLog(successorCheckpoint Checkpoint) error {
+	log := commitLogReader{
+		CommitLog: successorCheckpoint.CommitLog, disk: v.disk, commitKey: v.keys.commit,
+	}
+	records, err := log.recordsFrom()
+	if err != nil {
+		return err
+	}
+	if records, err = v.dropIncomplete(records); err != nil {
+		return err
+	}
+	v.nextSegment = successorCheckpoint.CommitLog.Segment
+	v.nextSequence = successorCheckpoint.CommitLog.Sequence + uint64(len(records))
+	if len(records) == 0 {
+		return nil
+	}
+
+	latest := make(map[uint64]commitEntry)
+	for _, record := range records {
+		for _, entry := range record.entries {
+			latest[entry.block] = entry
+		}
+	}
+	entries := slices.Collect(maps.Values(latest))
+	for _, entry := range entries {
+		v.slots.claim(entry.slot)
+	}
+	staged, err := v.tree.stage(entries, v.readNode)
+	if err != nil {
+		return err
+	}
+	if staged.root != records[len(records)-1].merkleRoot {
+		return fmt.Errorf("%w: replayed commits do not match their root", ErrIntegrity)
+	}
+	v.commitToTree(staged)
+	return nil
+}
+
+// dropIncomplete removes the last commit if its blocks did not all reach the
+// disk. Earlier ones did, since each commit is synced before the next begins.
+func (v *Volume) dropIncomplete(records []commitRecord) ([]commitRecord, error) {
+	if len(records) == 0 {
+		return records, nil
+	}
+	last := records[len(records)-1]
+	contents := alignedBuffer(blockSize)
+	for _, entry := range last.entries {
+		if _, err := v.disk.ReadAt(
+			contents,
+			v.checkpoint.slotOffset(entry.slot),
+		); err != nil {
+			return nil, fmt.Errorf("read block %d: %w", entry.block, err)
+		}
+		if v.blockTag(entry.block, contents) != entry.tag {
+			slog.Warn("dropping an incomplete commit", "sequence", last.sequence)
+			return records[:len(records)-1], nil
+		}
+	}
+	return records, nil
 }
 
 // blockLocation is where a block's latest contents are: in memory, or in a slot
@@ -954,7 +1069,8 @@ func Format(
 		}
 		return ErrFormatted
 	}
-	first.DatabaseID, first.CheckpointID, first.Released = options.DatabaseID, 1, true
+	// Its maximum unprotected age stays zero: no writer came before.
+	first.DatabaseID, first.CheckpointID = options.DatabaseID, 1
 	return first.publish(ctx, store, keys.checkpoint)
 }
 

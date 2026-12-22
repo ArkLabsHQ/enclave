@@ -43,9 +43,17 @@ func (l CommitLog) logOffset(segment, offset uint64) int64 {
 	return int64(segment*l.SegmentSize + offset)
 }
 
-// slotOffset finds a slot on the disk. The slots come after both segments.
-func (l CommitLog) slotOffset(slot uint64) int64 {
-	return int64(2*l.SegmentSize + slot*blockSize)
+// validate requires whole sectors and room for the largest commit.
+func (l CommitLog) validate() error {
+	if l.SegmentSize%sectorSize != 0 {
+		return fmt.Errorf("commit log segment of %d bytes is not a multiple of %d",
+			l.SegmentSize, sectorSize)
+	}
+	if recordSize := commitRecordSize(maxCommitEntries); l.SegmentSize < recordSize {
+		return fmt.Errorf("commit log segment of %d bytes is below the minimum %d",
+			l.SegmentSize, recordSize)
+	}
+	return nil
 }
 
 // Checkpoint is the root of trust for one recoverable state of a volume.
@@ -67,12 +75,15 @@ type Checkpoint struct {
 
 	// MaxUnprotectedAge is how long this writer may go on after being replaced.
 	MaxUnprotectedAge time.Duration
-	// Released means the writer stopped cleanly and acknowledges nothing more.
-	Released bool
 }
 
 func (c Checkpoint) holdsSlot(slot uint64) bool {
 	return slot != noSlot && slot < c.SlotCount
+}
+
+// slotOffset finds a slot on the disk. The slots come after both log segments.
+func (c Checkpoint) slotOffset(slot uint64) int64 {
+	return int64(2*c.CommitLog.SegmentSize + slot*blockSize)
 }
 
 // validate requires room for one commit and one saved tree beside a full volume,
@@ -81,22 +92,10 @@ func (c Checkpoint) validate() error {
 	if c.BlockCount == 0 {
 		return errors.New("the volume has no blocks")
 	}
-	if c.CommitLog.SegmentSize%sectorSize != 0 {
-		return fmt.Errorf(
-			"commit log segment of %d bytes is not a multiple of %d",
-			c.CommitLog.SegmentSize,
-			sectorSize,
-		)
+	if err := c.CommitLog.validate(); err != nil {
+		return err
 	}
-	if smallest := commitRecordSize(maxCommitBlocks); c.CommitLog.SegmentSize < smallest {
-		return fmt.Errorf(
-			"commit log segment of %d bytes is below the minimum %d",
-			c.CommitLog.SegmentSize,
-			smallest,
-		)
-	}
-	needed := 1 + c.BlockCount + 2*treeNodeCount(c.BlockCount) + maxCommitBlocks
-	if c.SlotCount < needed {
+	if needed := minimumSlotCount(c.BlockCount); c.SlotCount < needed {
 		return fmt.Errorf("the disk has room for %d slots, the volume needs at least %d",
 			c.SlotCount, needed)
 	}
@@ -138,6 +137,36 @@ func (c Checkpoint) publish(
 		return fmt.Errorf("%w: checkpoint %d is taken", ErrSuperseded, c.CheckpointID)
 	}
 	return nil
+}
+
+// publishTimes returns when the store received each copy of this checkpoint, by
+// the store's clock, earliest first. The host can store copies of its own.
+func (c Checkpoint) publishTimes(
+	ctx context.Context, store CheckpointStore, checkpointKey []byte,
+) ([]time.Time, error) {
+	sealed, err := c.seal(checkpointKey)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := store.Read(ctx, c.CheckpointID)
+	if err != nil {
+		return nil, fmt.Errorf("read checkpoint %d: %w", c.CheckpointID, err)
+	}
+	var copyTimes []time.Time
+	for _, storedCheckpoint := range stored {
+		if bytes.Equal(storedCheckpoint.Sealed, sealed) {
+			copyTimes = append(copyTimes, storedCheckpoint.PublishedAt)
+		}
+	}
+	if len(copyTimes) == 0 {
+		return nil, fmt.Errorf("checkpoint %d: %w", c.CheckpointID, errNoCheckpoint)
+	}
+	slices.SortFunc(copyTimes, time.Time.Compare)
+	// A missing time must not shorten the wait.
+	if copyTimes[0].IsZero() {
+		return nil, fmt.Errorf("the store gave no time for checkpoint %d", c.CheckpointID)
+	}
+	return copyTimes, nil
 }
 
 // openCheckpoint returns the checkpoint if this database wrote it as checkpointID.
@@ -205,7 +234,8 @@ func readAuthentic(
 	}
 	var authentic []Checkpoint
 	for _, storedCheckpoint := range stored {
-		checkpoint, err := openCheckpoint(checkpointKey, databaseID, checkpointID, storedCheckpoint)
+		checkpoint, err := openCheckpoint(
+			checkpointKey, databaseID, checkpointID, storedCheckpoint.Sealed)
 		if err != nil {
 			slog.Warn("ignoring a forged checkpoint", "number", checkpointID, "error", err)
 			continue
@@ -215,4 +245,15 @@ func readAuthentic(
 		}
 	}
 	return authentic, nil
+}
+
+// minimumSlotCount is the fewest slots with which a full volume can still write:
+//   - slot 0, which is never used
+//   - one slot per block and one per tree node, for the full volume itself
+//   - one per tree node again: a checkpoint saves each changed node to a new slot,
+//     and the old slot stays in use until that checkpoint is confirmed
+//   - maxCommitEntries, for the largest commit, whose new blocks need free slots
+//     while the blocks they replace are still held by the last checkpoint
+func minimumSlotCount(blockCount uint64) uint64 {
+	return 1 + blockCount + 2*treeNodeCount(blockCount) + maxCommitEntries
 }

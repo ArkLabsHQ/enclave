@@ -146,8 +146,9 @@ func (d *simulatedDisk) copyRange(from *simulatedDisk, offset, length int64) {
 
 // simulatedStore is a CheckpointStore shared by writers through storeClients.
 type simulatedStore struct {
-	mu     sync.Mutex
-	sealed map[uint64][][]byte
+	mu          sync.Mutex
+	sealed      map[uint64][][]byte
+	publishedAt map[uint64]time.Time
 }
 
 func (s *simulatedStore) client() *storeClient {
@@ -174,10 +175,11 @@ func (c *storeClient) Publish(_ context.Context, number uint64, sealed []byte) e
 		return errors.New("number is taken")
 	}
 	c.sealed[number] = [][]byte{slices.Clone(sealed)}
+	c.publishedAt[number] = time.Now()
 	return nil
 }
 
-func (c *storeClient) Read(_ context.Context, number uint64) ([][]byte, error) {
+func (c *storeClient) Read(_ context.Context, number uint64) ([]StoredCheckpoint, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.unreachable {
@@ -188,7 +190,13 @@ func (c *storeClient) Read(_ context.Context, number uint64) ([][]byte, error) {
 	}
 	c.simulatedStore.mu.Lock()
 	defer c.simulatedStore.mu.Unlock()
-	return slices.Clone(c.sealed[number]), nil
+	var stored []StoredCheckpoint
+	for _, sealed := range c.sealed[number] {
+		stored = append(stored, StoredCheckpoint{
+			Sealed: sealed, PublishedAt: c.publishedAt[number],
+		})
+	}
+	return stored, nil
 }
 
 func (c *storeClient) Numbers(context.Context) iter.Seq2[uint64, error] {
@@ -229,6 +237,13 @@ func newSimulatedDisk() *simulatedDisk {
 	}
 }
 
+func newSimulatedStore() *simulatedStore {
+	return &simulatedStore{
+		sealed:      make(map[uint64][][]byte),
+		publishedAt: make(map[uint64]time.Time),
+	}
+}
+
 func testOptions() Options {
 	key := make([]byte, 32)
 	key[0] = 7
@@ -246,15 +261,15 @@ func testCheckpoint(blockCount, spareSlots uint64) Checkpoint {
 	treeSlots := 2 * treeNodeCount(blockCount)
 	return Checkpoint{
 		BlockCount: blockCount,
-		SlotCount:  1 + blockCount + treeSlots + maxCommitBlocks + spareSlots,
-		CommitLog:  CommitLog{SegmentSize: commitRecordSize(maxCommitBlocks)},
+		SlotCount:  1 + blockCount + treeSlots + maxCommitEntries + spareSlots,
+		CommitLog:  CommitLog{SegmentSize: commitRecordSize(maxCommitEntries)},
 	}
 }
 
 // formatVolume returns an empty volume's disk and store.
 func formatVolume(t *testing.T, first Checkpoint) (*simulatedDisk, *simulatedStore) {
 	t.Helper()
-	store := &simulatedStore{sealed: make(map[uint64][][]byte)}
+	store := newSimulatedStore()
 	require.NoError(t, Format(t.Context(), store.client(), testOptions(), first))
 	return newSimulatedDisk(), store
 }

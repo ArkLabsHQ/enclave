@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [e2e, e2e-upgrade, database-postgres, database-crash, database-enclave]
+        check: [e2e, e2e-upgrade, database-enclave]
     steps:
       - uses: actions/checkout@v6
 

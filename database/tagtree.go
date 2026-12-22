@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"slices"
+	"sync"
 	"sync/atomic"
+
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -20,10 +23,12 @@ var unwrittenPage = &treeNode{}
 // means nothing was ever written there.
 type blockTag [tagSize]byte
 
-// stagedCommit is the tree after a commit that is not durable yet.
-type stagedCommit struct {
+// stagedTree is the tree after a commit that is not durable yet.
+type stagedTree struct {
 	root  blockTag
 	nodes map[nodePosition]*treeNode
+	// replacedSlots are where the commit's blocks were stored before.
+	replacedSlots []uint64
 }
 
 // nodeImage is a node to write to its newly assigned slot.
@@ -61,6 +66,16 @@ func (n *treeNode) digest(level int) blockTag {
 	return sha256.Sum256(message[:])
 }
 
+func (n *treeNode) writtenSlots() []uint64 {
+	var slots []uint64
+	for child, tag := range n.tags {
+		if tag != (blockTag{}) {
+			slots = append(slots, n.slots[child])
+		}
+	}
+	return slots
+}
+
 // nodePosition places a node: level 0 holds the block tags.
 type nodePosition struct {
 	level int
@@ -76,6 +91,9 @@ func (p nodePosition) parent() nodePosition {
 // A nil node above level 0 was never written. Nodes are replaced, not edited,
 // except for child slots while saving.
 type tagTree struct {
+	// volumeMu is the volume's lock, which stage takes to look in the cache.
+	volumeMu *sync.RWMutex
+
 	root     blockTag
 	rootSlot uint64
 	levels   [][]*treeNode
@@ -118,17 +136,52 @@ func (t *tagTree) page(index uint64) (*treeNode, bool) {
 	return nil, false
 }
 
-// stage works out the tree with entries applied. pages holds the current level 0
-// node of every entry. Each affected ancestor is hashed once.
-func (t *tagTree) stage(entries []commitEntry, pages map[uint64]*treeNode) stagedCommit {
-	staged := stagedCommit{nodes: make(map[nodePosition]*treeNode)}
-	changed := make(map[uint64]*treeNode, len(pages))
-	for index, page := range pages {
-		updated := *page
+// stage works out the tree with entries applied. readNode reads a node from the
+// disk and checks it against its tag. Each affected ancestor is hashed once.
+func (t *tagTree) stage(
+	entries []commitEntry,
+	readNode func(position nodePosition, tag blockTag, slot uint64) (*treeNode, error),
+) (stagedTree, error) {
+	indexes := make([]uint64, len(entries))
+	for i, entry := range entries {
+		indexes[i] = entry.block / treeFanout
+	}
+	slices.Sort(indexes)
+	indexes = slices.Compact(indexes)
+
+	pages := make([]*treeNode, len(indexes))
+	var loads errgroup.Group
+	loads.SetLimit(diskParallelism)
+	for i, index := range indexes {
+		loads.Go(func() error {
+			position := nodePosition{index: index}
+			t.volumeMu.RLock()
+			page, cached := t.page(index)
+			tag, slot := t.reference(position)
+			t.volumeMu.RUnlock()
+			if cached {
+				pages[i] = page
+				return nil
+			}
+			// Tags and slots change only under commitMu, and commit holds it while staging.
+			page, err := readNode(position, tag, slot)
+			pages[i] = page
+			return err
+		})
+	}
+	if err := loads.Wait(); err != nil {
+		return stagedTree{}, err
+	}
+
+	staged := stagedTree{nodes: make(map[nodePosition]*treeNode)}
+	changed := make(map[uint64]*treeNode, len(indexes))
+	for i, index := range indexes {
+		updated := *pages[i]
 		changed[index] = &updated
 	}
 	for _, entry := range entries {
 		page := changed[entry.block/treeFanout]
+		staged.replacedSlots = append(staged.replacedSlots, page.slots[entry.block%treeFanout])
 		page.tags[entry.block%treeFanout] = entry.tag
 		page.slots[entry.block%treeFanout] = entry.slot
 	}
@@ -139,7 +192,7 @@ func (t *tagTree) stage(entries []commitEntry, pages map[uint64]*treeNode) stage
 			staged.nodes[position] = node
 			if position == t.top() {
 				staged.root = node.digest(level)
-				return staged
+				return staged, nil
 			}
 			above := position.parent()
 			if parents[above.index] == nil {
@@ -153,11 +206,11 @@ func (t *tagTree) stage(entries []commitEntry, pages map[uint64]*treeNode) stage
 		}
 		changed = parents
 	}
-	return staged
+	return staged, nil
 }
 
-// install makes a staged commit the current tree.
-func (t *tagTree) install(staged stagedCommit) {
+// promoteStagedTree makes the staged tree the current one.
+func (t *tagTree) promoteStagedTree(staged stagedTree) {
 	for position, node := range staged.nodes {
 		t.put(position, node)
 		t.unsaved[position] = struct{}{}
@@ -255,14 +308,15 @@ func (t *tagTree) evictable(index uint64) bool {
 	return !saving
 }
 
-func newTagTree(blockCount uint64, root blockTag, rootSlot uint64, pageLimit int) *tagTree {
+func newTagTree(checkpoint Checkpoint, pageLimit int, volumeMu *sync.RWMutex) *tagTree {
 	t := &tagTree{
-		root:      root,
-		rootSlot:  rootSlot,
+		volumeMu:  volumeMu,
+		root:      checkpoint.MerkleRoot,
+		rootSlot:  checkpoint.RootSlot,
 		unsaved:   make(map[nodePosition]struct{}),
 		pageLimit: pageLimit,
 	}
-	for _, count := range treeLevels(blockCount) {
+	for _, count := range treeLevels(checkpoint.BlockCount) {
 		t.levels = append(t.levels, make([]*treeNode, count))
 	}
 	t.recentlyRead = make([]atomic.Bool, len(t.levels[0]))

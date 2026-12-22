@@ -1,4 +1,4 @@
-package main
+package database
 
 import (
 	"bytes"
@@ -38,7 +38,7 @@ type s3CheckpointStore struct {
 func (s *s3CheckpointStore) Publish(ctx context.Context, number uint64, sealed []byte) error {
 	_, err := s.s3.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:                    aws.String(s.bucket),
-		Key:                       aws.String(checkpointKey(number)),
+		Key:                       aws.String(checkpointObjectKey(number)),
 		Body:                      bytes.NewReader(sealed),
 		IfNoneMatch:               aws.String("*"),
 		ObjectLockMode:            s3types.ObjectLockModeCompliance,
@@ -49,9 +49,11 @@ func (s *s3CheckpointStore) Publish(ctx context.Context, number uint64, sealed [
 
 // Read returns every locked version, since a delete marker lets a second writer
 // through. It skips versions without a lock: the host can replace those.
-func (s *s3CheckpointStore) Read(ctx context.Context, number uint64) ([][]byte, error) {
-	var stored [][]byte
-	key := checkpointKey(number)
+func (s *s3CheckpointStore) Read(
+	ctx context.Context, number uint64,
+) ([]StoredCheckpoint, error) {
+	var stored []StoredCheckpoint
+	key := checkpointObjectKey(number)
 	err := runtime.ForEachObjectVersion(ctx, s.s3, s.bucket, key, errCheckpointStore,
 		"list checkpoint versions",
 		func(versionKey, versionID string, lastModified *time.Time) (bool, error) {
@@ -66,7 +68,9 @@ func (s *s3CheckpointStore) Read(ctx context.Context, number uint64) ([][]byte, 
 				return false, err
 			}
 			if locked {
-				stored = append(stored, sealed)
+				stored = append(stored, StoredCheckpoint{
+					Sealed: sealed, PublishedAt: aws.ToTime(lastModified),
+				})
 			}
 			return false, nil
 		})
@@ -95,9 +99,9 @@ func (s *s3CheckpointStore) Numbers(ctx context.Context) iter.Seq2[uint64, error
 	}
 }
 
-// checkpointKey counts down, because S3 lists keys in ascending order and the
-// newest checkpoint is wanted first.
-func checkpointKey(number uint64) string {
+// checkpointObjectKey counts down, because S3 lists keys in ascending order and
+// the newest checkpoint is wanted first.
+func checkpointObjectKey(number uint64) string {
 	return fmt.Sprintf("%s%020d", checkpointPrefix, ^number)
 }
 
@@ -106,5 +110,5 @@ func checkpointNumber(key string) (uint64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	return ^countdown, checkpointKey(^countdown) == key
+	return ^countdown, checkpointObjectKey(^countdown) == key
 }

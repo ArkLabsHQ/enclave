@@ -34,5 +34,6 @@ func NewRootCommand() *cobra.Command {
 	}
 	root.AddCommand(newCurlCommand())
 	root.AddCommand(newVerifyMigrationCommand())
+	root.AddCommand(newIdentityCommand())
 	return root
 }

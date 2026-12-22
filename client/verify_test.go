@@ -116,6 +116,7 @@ func TestFetchAndVerifyAttestationRejectsInvalidCertificateChain(t *testing.T) {
 				context.Background(),
 				srv.Client(),
 				srv.URL,
+				"/enclave/attestation",
 				pcr0,
 				false,
 			)

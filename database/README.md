@@ -4,7 +4,7 @@
 controls. Any change the host makes to the disk is detected: the read fails, or
 the volume refuses to open.
 
-This is a proof of concept. Applications cannot connect to the database yet, and
+This is a proof of concept. One attested application can use each database, and
 the data is not encrypted.
 
 The program is `cmd/database`: PostgreSQL in a Nitro Sandbox, with its key from KMS
@@ -52,6 +52,8 @@ so it cannot stop a healthy one.
 | Changes, swaps or replaces data, tree nodes or log records | Detected. A bad 8 KiB block can hold parts of two files, and then neither part can be read |
 | Puts back a whole older disk | Refused at start |
 | Runs two writers at once | One of them stops for good |
+| Starts the old image again after an upgrade | It takes the database back until you retire its key. The upgraded app refuses it |
+| Connects to the database | Refused, unless it proves by attestation that it is the owner app |
 | Deletes the latest commit log records, or damages the last commit, while the enclave is down | **Accepted**, as it looks like a crash. Commits since the latest checkpoint can be lost, at most the maximum unprotected age of them |
 | Destroys the disk, or blocks the disk or checkpoints | The service stops |
 | Reads the disk | Sees everything: the data is not encrypted |
@@ -128,6 +130,59 @@ on `<bucket>/database-checkpoint/*` in its state bucket.
 **Stopping:** the host can only kill a sandbox. Nothing acknowledged is lost, but
 the next start waits up to the maximum unprotected age.
 
+## Apps
+
+An app enclave reaches the database through its own runtime. These go in the app's
+image, where they are measured; SSM cannot change them:
+
+| Setting | Value |
+|---|---|
+| `ENCLAVE_DATABASE_ADDRESS` | `host:port` that reaches the database's port `5433` |
+| `ENCLAVE_DATABASE_PCR0` | The database image's PCR0 |
+| `ENCLAVE_DATABASE_IDENTITY` | The database's identity key, in hex |
+
+The app's runtime then listens on `127.0.0.1:5432`, so the app connects as to a
+local PostgreSQL, as the user `postgres`. Each connection is TLS 1.3, and each
+side's certificate carries an attestation of its image and its identity key:
+
+- **The app's runtime checks** the database's image and identity against these
+  settings.
+- **The database** takes the first attested app as its owner. It saves the app's
+  identity in `/data/client` and confirms a checkpoint before passing any of its
+  traffic to PostgreSQL. From then on it accepts only that identity, also after a
+  restart.
+
+**Identity:** every enclave's runtime derives an Ed25519 identity key from its
+master seed, without PCR0, so an upgrade keeps it. To read the database's:
+
+```sh
+enclave identity --base-url https://<database> --expected-pcr0 <PCR0>
+```
+
+It fetches `GET /enclave/v1/identity` with a fresh nonce, checks the attestation
+and PCR0, and prints the key for `ENCLAVE_DATABASE_IDENTITY`.
+
+## Upgrading
+
+The runtime hands the master seed to the new image, as in a
+[blue/green migration](../README.md#bluegreen-migration). The new image then has the
+same disk key and identity, and reads the same checkpoints. An app accepts one
+database image, so it is upgraded too.
+
+1. Build the new image with `ENCLAVE_PREVIOUS_PCR0` set to the running image's PCR0.
+2. Migrate the app to an image whose `ENCLAVE_DATABASE_PCR0` is the new PCR0. It
+   reaches the database after step 4.
+3. Start the new image beside the running one, on the same disk, in a network
+   namespace of its own. It waits as a candidate.
+4. After the cooldown, the running image hands over. The new image takes the
+   volume over, and the old one stops at its next checkpoint. The new one then
+   waits out the old one's unprotected writes, at most the maximum unprotected age.
+5. Send the app's traffic to its new image: the old app image cannot reach the new
+   database.
+6. Retire the old image's key, as **Retiring keys** under
+   [Blue/green migration](../README.md#bluegreen-migration) describes. Until then the
+   host can start the old image again, and it takes the database back.
+
 ## Tests
 
 ```sh
@@ -141,11 +196,13 @@ tears and reorders writes that were not synced.
 
 `database-enclave` uses AWS mocks and a software security module. It covers
 killing the sandbox under load, S3 being unreachable, a second sandbox taking
-over, and a changed, rolled-back or forged disk and checkpoint. It does not test
-memory isolation.
+over, and a changed, rolled-back or forged disk and checkpoint. An app in an
+emulated enclave owns the database, and an upgrade to a new image keeps its rows
+and identity. It does not test memory isolation.
 
-The same steps passed on EC2 in a confidential sandbox, with the real KMS, S3 and
-EBS. The predicted PCR0 matched the one KMS received.
+Without the app and the upgrade, the same steps passed on EC2 in a confidential
+sandbox, with the real KMS, S3 and EBS. The predicted PCR0 matched the one KMS
+received.
 
 ## Results
 

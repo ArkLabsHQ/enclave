@@ -1,8 +1,11 @@
-# database-enclave.nix prepends helpers.py. The driver supplies aws, client and host.
+# database-enclave.nix prepends UPGRADED_PCR0, DATABASE_IDENTITY and helpers.py. The
+# driver supplies aws, client and host.
 
 DISK = "/dev/vdb"
 CHECKPOINTS = "database-checkpoint/"
 SECOND = "ip netns exec second "
+# The sandbox that runs the upgraded image, in the main network.
+UPGRADED = "upgraded-sandbox"
 # The app on the client node, a deployment of its own.
 CLIENT_APP = "databaseclient"
 
@@ -20,14 +23,14 @@ def sql_fails(statement, where="", timeout=5):
     )
 
 
-def wait_ready(where="", unit="sandbox"):
+def wait_ready(where="", unit="sandbox", timeout=180):
     healthy = f"{where}curl -skf --max-time 5 https://192.168.127.2/health"
     failed = (
         f"journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show -P InvocationID {unit}) -o cat "
         "| grep -q 'database failed'"
     )
     try:
-        host.wait_until_succeeds(f"{healthy} || {failed}", timeout=180)
+        host.wait_until_succeeds(f"{healthy} || {failed}", timeout=timeout)
         host.succeed(healthy)
     except Exception:
         print(host.execute(f"journalctl -u {unit} --no-pager -o cat | tail -n 150")[1])
@@ -44,10 +47,10 @@ def start(unit="sandbox", where=""):
     wait_ready(where, unit)
 
 
-def expect_refusal(reason):
-    host.succeed("systemctl start sandbox")
+def expect_refusal(reason, unit="sandbox"):
+    host.succeed(f"systemctl start {unit}")
     host.wait_until_succeeds(
-        f"journalctl -u sandbox -o cat | grep 'database failed' | grep -qF {shlex.quote(reason)}",
+        f"journalctl -u {unit} -o cat | grep 'database failed' | grep -qF {shlex.quote(reason)}",
         timeout=180,
     )
 
@@ -186,17 +189,39 @@ with subtest("a second sandbox takes over and the first stops"):
     kill()
     kill("second-sandbox")
 
+with subtest("an upgraded image takes the database over from the running one"):
+    # The old image moves to the second network: the new one runs in the main one.
+    start("second-sandbox", SECOND)
+    # The new image waits as a candidate until the old one hands over, after the cooldown.
+    host.succeed(f"systemctl start {UPGRADED}")
+    try:
+        wait_ready(unit=UPGRADED, timeout=420)
+    except Exception:
+        print(host.execute("journalctl -u second-sandbox --no-pager -o cat | tail -n 150")[1])
+        raise
+    host.wait_until_fails(f"{SECOND}curl -skf --max-time 5 https://192.168.127.2/health", timeout=30)
+    assert sql("select count(*) from secret") == "2"
+    check_rows()
+    # The identity outlives the upgrade, so the app's pinned identity still holds.
+    identity = host.succeed(
+        f"enclave identity --base-url https://192.168.127.2 --expected-pcr0 {UPGRADED_PCR0} "
+        "--insecure-skip-cose-verify"
+    ).strip()
+    assert identity == DATABASE_IDENTITY, identity
+    kill("second-sandbox")
+    kill(UPGRADED)
+
 with subtest("forged checkpoints change nothing"):
     # The mock refuses the delete that would add a delete marker on S3.
     newest = newest_checkpoint_key()
     ahead = f"{CHECKPOINTS}{int(newest.removeprefix(CHECKPOINTS)) - 10**6:020d}"  # keys count down
     for key in (newest, ahead):
         cloud(f"s3api put-object --bucket {INTENT_BUCKET} --key {key} --body /etc/hostname")
-    start()
+    start(UPGRADED)
     assert sql("select count(*) from secret") == "2"
     check_rows()
     sql("checkpoint")
-    kill()
+    kill(UPGRADED)
 
 host.succeed(f"dd if={DISK} of=/root/older bs=4M conv=sparse")
 
@@ -208,10 +233,10 @@ with subtest("a changed row cannot be read"):
     for place in places:
         host.succeed(f"printf T | dd of={DISK} bs=1 seek={place} conv=notrunc status=none")
     host.succeed(f"sync {DISK}")
-    start()
+    start(UPGRADED)
     assert "could not read blocks" in sql_fails("select word from secret")
-    kill()
+    kill(UPGRADED)
 
 with subtest("an older copy of the disk is refused"):
     host.succeed(f"dd if=/root/older of={DISK} bs=4M conv=fsync")
-    expect_refusal("does not match checkpoint")
+    expect_refusal("does not match checkpoint", UPGRADED)

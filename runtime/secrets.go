@@ -34,6 +34,7 @@ const (
 	storageDEKDerivationName         = runtimeDerivationPrefix + "StorageDEK"
 	acmeAccountKeyDerivationName     = runtimeDerivationPrefix + "ACMEAccountKey"
 	responseSigningKeyDerivationName = runtimeDerivationPrefix + "ResponseSigningKey"
+	peerIdentityKeyDerivationName    = runtimeDerivationPrefix + "PeerIdentityKey"
 )
 
 // commitmentCutoff is a lower-case hex commitment and its cutoff, "" for none.
@@ -117,6 +118,18 @@ func deriveResponseSigningKey(seed []byte, pcr0 []byte) (ed25519.PrivateKey, err
 	return deriveValidScalar(
 		seed,
 		info,
+		func(candidate []byte) (ed25519.PrivateKey, bool) {
+			return ed25519.NewKeyFromSeed(candidate), true
+		},
+	)
+}
+
+// derivePeerIdentityKey derives the key that names a deployment to other
+// enclaves. It leaves PCR0 out, so an upgrade keeps it.
+func derivePeerIdentityKey(seed []byte) (ed25519.PrivateKey, error) {
+	return deriveValidScalar(
+		seed,
+		peerIdentityKeyDerivationName,
 		func(candidate []byte) (ed25519.PrivateKey, bool) {
 			return ed25519.NewKeyFromSeed(candidate), true
 		},

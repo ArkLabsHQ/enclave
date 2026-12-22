@@ -92,6 +92,7 @@ type GenesisInfo struct {
 type Servers interface {
 	Start(ctx context.Context, cfg Config) error
 	ConfigureEnclaveInfoHandler(migrator Migrator) error
+	ConfigureIdentityHandler(identity *PeerIdentity)
 	ReportBootFailure(err error)
 }
 
@@ -148,7 +149,9 @@ func SetupHttpServers(
 	// OTLP forwarding stays on loopback because requests use instance credentials.
 	rm := http.NewServeMux()
 	rm.Handle("GET /enclave/attestation", routeSpan(
-		cfg.ExportTraces, "enclave-attestation", whenReady(rt, attestationHandler(nsm, attData)),
+		cfg.ExportTraces,
+		"enclave-attestation",
+		whenReady(rt, attestationHandler(nsm, attData.UserData)),
 	))
 
 	em := http.NewServeMux()
@@ -323,6 +326,15 @@ func (s *servers) ConfigureEnclaveInfoHandler(migrator Migrator) error {
 	))
 
 	return nil
+}
+
+// ConfigureIdentityHandler serves an attestation of this deployment's identity.
+func (s *servers) ConfigureIdentityHandler(identity *PeerIdentity) {
+	s.rm.Handle("GET /enclave/v1/identity", routeSpan(
+		s.cfg.ExportTraces,
+		"enclave-identity",
+		attestationHandler(identity.nsm, identity.identityUserData),
+	))
 }
 
 // ReportBootFailure exposes startup errors before telemetry is available.
@@ -510,8 +522,10 @@ func whenReady(rt RuntimeState, next http.Handler) http.Handler {
 	})
 }
 
-// attestationHandler serves NSM attestation bound to the currently served TLS leaf.
-func attestationHandler(nsm NSM, attData *AttestationData) http.HandlerFunc {
+// attestationHandler serves NSM attestation of what readUserData returns.
+func attestationHandler(
+	nsm NSM, readUserData func(context.Context) ([]byte, error),
+) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, errBadForm, http.StatusBadRequest)
@@ -529,7 +543,7 @@ func attestationHandler(nsm NSM, attData *AttestationData) http.HandlerFunc {
 			return
 		}
 
-		userData, err := attData.UserData(r.Context())
+		userData, err := readUserData(r.Context())
 		if err != nil {
 			slog.Error("attestation user_data", "error", err)
 			http.Error(w, errFailedAttestation, http.StatusInternalServerError)

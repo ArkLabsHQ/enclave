@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -280,7 +281,7 @@ func handleDecrypt(w http.ResponseWriter, r *http.Request, upstream *url.URL, pr
 		return
 	}
 
-	rsaPub, err := extractRSAPubKeyFromAttestationDoc(req.Recipient.AttestationDocument)
+	rsaPub, _, err := extractRSAPubKeyFromAttestationDoc(req.Recipient.AttestationDocument)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("extract RSA key from attestation doc: %v", err), http.StatusBadRequest)
 		return
@@ -350,7 +351,7 @@ func handleGenerateDataKey(w http.ResponseWriter, r *http.Request, upstream *url
 		return
 	}
 
-	rsaPub, err := extractRSAPubKeyFromAttestationDoc(req.Recipient.AttestationDocument)
+	rsaPub, pcr0, err := extractRSAPubKeyFromAttestationDoc(req.Recipient.AttestationDocument)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("extract RSA key from attestation doc: %v", err), http.StatusBadRequest)
 		return
@@ -362,6 +363,19 @@ func handleGenerateDataKey(w http.ResponseWriter, r *http.Request, upstream *url
 		http.Error(w, fmt.Sprintf("marshal stripped request: %v", err), http.StatusInternalServerError)
 		return
 	}
+	// MiniStack encrypts the fixed seed instead, so later Decrypts return it too.
+	seed := fixedSeed(pcr0)
+	if seed != nil {
+		r.Header.Set("X-Amz-Target", "TrentService.Encrypt")
+		strippedBody, err = json.Marshal(struct {
+			KeyId     string
+			Plaintext []byte
+		}{req.KeyId, seed})
+		if err != nil {
+			http.Error(w, fmt.Sprintf("marshal encrypt request: %v", err), http.StatusInternalServerError)
+			return
+		}
+	}
 
 	respBody, ok := forwardToUpstream(w, r, upstream, strippedBody)
 	if !ok {
@@ -372,6 +386,9 @@ func handleGenerateDataKey(w http.ResponseWriter, r *http.Request, upstream *url
 	if err := json.Unmarshal(respBody, &genResp); err != nil {
 		http.Error(w, fmt.Sprintf("parse upstream response: %v", err), http.StatusBadGateway)
 		return
+	}
+	if seed != nil {
+		genResp.Plaintext = base64.StdEncoding.EncodeToString(seed)
 	}
 
 	plaintext, err := base64.StdEncoding.DecodeString(genResp.Plaintext)
@@ -502,10 +519,11 @@ func buildCMSEnvelopedData(plaintext []byte, pubKey *rsa.PublicKey) ([]byte, err
 	return asn1.Marshal(ci)
 }
 
-func extractRSAPubKeyFromAttestationDoc(attestB64 string) (*rsa.PublicKey, error) {
+// extractRSAPubKeyFromAttestationDoc also returns the PCR0 the document attests.
+func extractRSAPubKeyFromAttestationDoc(attestB64 string) (*rsa.PublicKey, []byte, error) {
 	attestRaw, err := base64.StdEncoding.DecodeString(attestB64)
 	if err != nil {
-		return nil, fmt.Errorf("base64 decode: %w", err)
+		return nil, nil, fmt.Errorf("base64 decode: %w", err)
 	}
 
 	var tagged cbor.Tag
@@ -517,36 +535,54 @@ func extractRSAPubKeyFromAttestationDoc(attestB64 string) (*rsa.PublicKey, error
 
 	var coseSign1 []cbor.RawMessage
 	if err := cbor.Unmarshal(attestRaw, &coseSign1); err != nil {
-		return nil, fmt.Errorf("unmarshal COSE Sign1: %w", err)
+		return nil, nil, fmt.Errorf("unmarshal COSE Sign1: %w", err)
 	}
 	if len(coseSign1) < 4 {
-		return nil, fmt.Errorf("invalid COSE Sign1: expected 4 elements, got %d", len(coseSign1))
+		return nil, nil, fmt.Errorf("invalid COSE Sign1: expected 4 elements, got %d", len(coseSign1))
 	}
 
 	var payloadBytes []byte
 	if err := cbor.Unmarshal(coseSign1[2], &payloadBytes); err != nil {
-		return nil, fmt.Errorf("unmarshal payload: %w", err)
+		return nil, nil, fmt.Errorf("unmarshal payload: %w", err)
 	}
 
 	var doc struct {
-		PublicKey []byte `cbor:"public_key"`
+		PublicKey []byte          `cbor:"public_key"`
+		PCRs      map[uint][]byte `cbor:"pcrs"`
 	}
 	if err := cbor.Unmarshal(payloadBytes, &doc); err != nil {
-		return nil, fmt.Errorf("unmarshal attestation doc: %w", err)
+		return nil, nil, fmt.Errorf("unmarshal attestation doc: %w", err)
 	}
 	if len(doc.PublicKey) == 0 {
-		return nil, fmt.Errorf("no public_key in attestation document")
+		return nil, nil, fmt.Errorf("no public_key in attestation document")
 	}
 
 	pub, err := x509.ParsePKIXPublicKey(doc.PublicKey)
 	if err != nil {
-		return nil, fmt.Errorf("parse public key: %w", err)
+		return nil, nil, fmt.Errorf("parse public key: %w", err)
 	}
 	rsaPub, ok := pub.(*rsa.PublicKey)
 	if !ok {
-		return nil, fmt.Errorf("public key is not RSA, got %T", pub)
+		return nil, nil, fmt.Errorf("public key is not RSA, got %T", pub)
 	}
-	return rsaPub, nil
+	return rsaPub, doc.PCRs[0], nil
+}
+
+// fixedSeed is FIXED_SEED for a recipient attesting FIXED_SEED_PCR0, so a test
+// knows that enclave's keys in advance. It is nil for every other recipient.
+func fixedSeed(pcr0 []byte) []byte {
+	fixedPCR0 := envOrDefault("FIXED_SEED_PCR0", "")
+	if fixedPCR0 == "" {
+		return nil
+	}
+	if !strings.EqualFold(hex.EncodeToString(pcr0), fixedPCR0) {
+		return nil
+	}
+	seed, err := hex.DecodeString(envOrDefault("FIXED_SEED", ""))
+	if err != nil {
+		log.Fatalf("invalid FIXED_SEED: %v", err)
+	}
+	return seed
 }
 
 func envOrDefault(key, fallback string) string {

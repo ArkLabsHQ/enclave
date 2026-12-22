@@ -248,15 +248,15 @@ func (v *Volume) Flush() error {
 	return v.awaitProtection()
 }
 
-// Checkpoint publishes the committed state. After a failure other than
-// ErrSuperseded, calling it again retries the same checkpoint.
+// Checkpoint publishes every commit made before it was called. After a failure
+// other than ErrSuperseded, calling it again retries the same checkpoint first.
 func (v *Volume) Checkpoint(ctx context.Context) error {
 	v.checkpointMu.Lock()
 	defer v.checkpointMu.Unlock()
 	if err := v.failureReason(); err != nil {
 		return err
 	}
-	return v.publishNext(ctx)
+	return v.publishCommitted(ctx)
 }
 
 // Close commits what is buffered and publishes a final checkpoint, so that the
@@ -281,12 +281,7 @@ func (v *Volume) Close(ctx context.Context) error {
 		return err
 	}
 	v.fail(ErrClosed)
-	if v.pending != nil {
-		if err := v.publishNext(ctx); err != nil {
-			return err
-		}
-	}
-	return v.publishNext(ctx)
+	return v.publishCommitted(ctx)
 }
 
 // Wait blocks until the volume has stopped for good, and returns the reason.
@@ -721,6 +716,17 @@ func (v *Volume) runCheckpoints(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// publishCommitted publishes every commit made so far. A pending checkpoint was
+// sealed before some of them, so it goes first. The caller holds checkpointMu.
+func (v *Volume) publishCommitted(ctx context.Context) error {
+	if v.pending != nil {
+		if err := v.publishNext(ctx); err != nil {
+			return err
+		}
+	}
+	return v.publishNext(ctx)
 }
 
 // publishNext publishes the pending checkpoint, sealing a new one if there is

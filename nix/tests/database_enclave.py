@@ -1,8 +1,10 @@
-# database-enclave.nix prepends helpers.py. The driver supplies aws and host.
+# database-enclave.nix prepends helpers.py. The driver supplies aws, client and host.
 
 DISK = "/dev/vdb"
 CHECKPOINTS = "database-checkpoint/"
 SECOND = "ip netns exec second "
+# The app on the client node, a deployment of its own.
+CLIENT_APP = "databaseclient"
 
 
 def sql(statement, where="", timeout=30):
@@ -65,6 +67,32 @@ def check_rows():
     return acknowledged
 
 
+def setup_client_deployment():
+    """What the app's runtime needs: none of it is shared with the database."""
+    root = f"/ark/e2e/dev/{CLIENT_APP}/enclave"
+    for name, value in (
+        ("CertBucketName", CERT_BUCKET),
+        ("LeaseBucketName", LEASE_BUCKET),
+        ("inherit/e2e-inherited", INHERITED_WITH_CUTOFF),
+    ):
+        cloud(f"ssm put-parameter --name {root}/{name} --type String --value {value}")
+    digest = hashlib.sha256(f"ark/e2e/dev\x00{CLIENT_APP}".encode()).digest()[:8].hex()
+    bucket = f"enclave-{AWS_ACCOUNT_ID}-{digest}-migration-intents"
+    cloud(f"s3api create-bucket --bucket {bucket} --object-lock-enabled-for-bucket")
+    cloud(
+        f"s3api put-bucket-versioning --bucket {bucket} "
+        "--versioning-configuration Status=Enabled"
+    )
+
+
+def app_sql(statement):
+    """Runs a statement in the app, which reaches the database through its runtime."""
+    return client.succeed(
+        f"curl -skf --http1.1 --max-time 60 --data-binary {shlex.quote(statement)} "
+        "https://127.0.0.1/test/sql | jq -r .result"
+    ).strip()
+
+
 def newest_checkpoint_key():
     return cloud(
         f"s3api list-object-versions --bucket {INTENT_BUCKET} --prefix {CHECKPOINTS} "
@@ -73,6 +101,8 @@ def newest_checkpoint_key():
 
 
 setup_aws()
+setup_client_deployment()
+client.start()
 host.start()
 host.wait_for_unit("mock-imds.service")
 
@@ -83,6 +113,17 @@ with subtest("the first boot creates the database"):
     sql("insert into secret values ('tamper-with-me')")
     host.succeed("pgbench -h 192.168.127.2 -U postgres -i -q -s 5 postgres")
     host.succeed("echo 0 > /root/acknowledged")
+
+with subtest("the first attested app owns the database"):
+    wait_enclave_healthy(client)
+    assert app_sql("create table from_app (word text)") == "CREATE TABLE"
+    assert app_sql("insert into from_app values ('enrolled')") == "INSERT 0 1"
+    assert sql("select word from from_app") == "enrolled"
+    # Without an attested certificate, the host gets no further than TLS.
+    host.fail("timeout 10 psql -h 192.168.127.2 -p 5433 -U postgres -c 'select 1'")
+    host.wait_until_succeeds(
+        "journalctl -u sandbox -o cat | grep -q 'refused a client'", timeout=30
+    )
 
 with subtest("a sandbox killed under load loses nothing it acknowledged"):
     # Each number is recorded only after PostgreSQL acknowledged its row.
@@ -99,6 +140,9 @@ with subtest("a sandbox killed under load loses nothing it acknowledged"):
     kill()
     start()
     assert check_rows() > 20
+
+with subtest("the owner still connects after a restart"):
+    assert app_sql("insert into from_app values ('after a restart')") == "INSERT 0 1"
 
 with subtest("a power cut on the host loses nothing the sandbox acknowledged"):
     # Only what the sandbox writes from here on is at risk.

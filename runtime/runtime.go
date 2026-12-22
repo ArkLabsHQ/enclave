@@ -58,6 +58,7 @@ type EstablishedState struct {
 	S3      S3API
 	// LockedBucket is the Object Lock bucket named by the verified snapshot.
 	LockedBucket string
+	PeerIdentity *PeerIdentity
 }
 
 // RunningApp is a started in-process app. Wait returns once it has exited.
@@ -276,6 +277,13 @@ func run(ctx context.Context, cfg Config, launcher appLauncher) (err error) {
 		"response signing key",
 		"public_key", hex.EncodeToString(result.responseSigningKey.Public().(ed25519.PublicKey)),
 	)
+	identityKey, err := derivePeerIdentityKey(result.masterSeed)
+	if err != nil {
+		return fmt.Errorf("derive peer identity key: %w", err)
+	}
+	identity := &PeerIdentity{nsm: nsm, key: identityKey}
+	servers.ConfigureIdentityHandler(identity)
+	slog.Info("peer identity", "public_key", hex.EncodeToString(identity.publicKey()))
 
 	go migrator.RunPredecessorHandoff(
 		ctx,
@@ -301,10 +309,17 @@ func run(ctx context.Context, cfg Config, launcher appLauncher) (err error) {
 	}
 	rt.SetTLSCertCallback(withDefaultSNI(cfg.FQDN, tlsCertCb))
 
+	if cfg.Database != nil {
+		if err := forwardDatabase(ctx, *cfg.Database, identity); err != nil {
+			return fmt.Errorf("failed to forward the database: %w", err)
+		}
+	}
+
 	app, err := launcher.start(ctx, rt, cfg, otelToken, EstablishedState{
 		Secrets:      result.secrets,
 		S3:           aws.S3,
 		LockedBucket: result.migrationIntentBucketName,
+		PeerIdentity: identity,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to start upstream app: %w", err)

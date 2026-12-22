@@ -89,7 +89,7 @@
                 };
                 modRoot = "database";
                 subPackages = [ "cmd/database" ];
-                vendorHash = "sha256-GrBZYnYiuXti9wKzZ67w7PeuWr4L/Zrl8Jh2cipdNxg=";
+                vendorHash = "sha256-477B88mWT20gJk6610RMZma0EgnXxatu1fNoxoVeWew=";
                 env.CGO_ENABLED = "0";
               };
 
@@ -166,6 +166,8 @@
             inherit (import ./nix/tests { inherit pkgs system self previous-release; })
               awsNode
               commonEifEnv
+              mkTestEif
+              mkEnclaveNode
               ;
           };
           database-enclave-async = import ./nix/tests/database-enclave.nix {
@@ -173,6 +175,8 @@
             inherit (import ./nix/tests { inherit pkgs system self previous-release; })
               awsNode
               commonEifEnv
+              mkTestEif
+              mkEnclaveNode
               ;
             ioEngine = "Async";
           };

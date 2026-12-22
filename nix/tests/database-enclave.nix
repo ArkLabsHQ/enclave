@@ -1,11 +1,14 @@
-# Runs the database image in Firecracker: one machine has the AWS mocks, the
-# other hosts the sandbox and its disk. The NSM is software, so this does not
-# test memory isolation.
+# Runs the database image in Firecracker: one machine has the AWS mocks, one
+# hosts the sandbox and its disk, and one runs the app that owns the database in
+# an emulated Nitro Enclave. The NSMs are software, so this does not test memory
+# isolation.
 {
   pkgs,
   self,
   awsNode,
   commonEifEnv,
+  mkTestEif,
+  mkEnclaveNode,
   # Firecracker's disk engine: "Sync", or "Async" through io_uring.
   ioEngine ? "Sync",
 }:
@@ -24,6 +27,22 @@ let
       local all all trust
       host all all 192.168.127.1/32 trust
     '';
+  };
+
+  databasePCR0 = (builtins.fromJSON (builtins.readFile "${image}/pcr.json")).PCR0;
+  # The KMS mock gives the database this master seed. runtime/secrets_test.go
+  # checks that it derives this identity.
+  databaseSeed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+  databaseIdentity = "4e047d2eadcb63256cfc638907d253b62c3e8ddcf4a4d7ae6cb78af031736ae0";
+
+  # A deployment of its own, whose runtime forwards its database connections.
+  clientEif = mkTestEif self {
+    ENCLAVE_PREVIOUS_PCR0 = "genesis";
+    ENCLAVE_APP_NAME = "databaseclient";
+    # The host node: nodes are numbered by name, after aws and client.
+    ENCLAVE_DATABASE_ADDRESS = "192.168.1.3:5433";
+    ENCLAVE_DATABASE_PCR0 = databasePCR0;
+    ENCLAVE_DATABASE_IDENTITY = databaseIdentity;
   };
 
   firecracker = pkgs.firecracker.overrideAttrs (old: {
@@ -150,6 +169,15 @@ let
             Restart = "on-failure";
           };
         };
+        # The app reaches the sandbox's listener for attested clients here.
+        client-port = {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network.target" ];
+          serviceConfig = {
+            ExecStart = "${pkgs.socat}/bin/socat TCP4-LISTEN:5433,reuseaddr,fork TCP4:192.168.127.2:5433";
+            Restart = "on-failure";
+          };
+        };
         sandbox.serviceConfig.ExecStart = sandbox;
         second-sandbox.serviceConfig = {
           ExecStart = sandbox;
@@ -161,7 +189,14 @@ in
 pkgs.testers.runNixOSTest {
   name = "database-enclave";
   nodes = {
-    aws = awsNode;
+    aws = {
+      imports = [ awsNode ];
+      systemd.services.awsmocks.environment = {
+        FIXED_SEED_PCR0 = databasePCR0;
+        FIXED_SEED = databaseSeed;
+      };
+    };
+    client = mkEnclaveNode clientEif;
     host = hostNode;
   };
   testScript = builtins.readFile ./helpers.py + "\n" + builtins.readFile ./database_enclave.py;

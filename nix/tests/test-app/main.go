@@ -12,12 +12,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/metric"
@@ -29,6 +31,9 @@ const (
 	maxOffsetMs = 10_000
 
 	signingKeyEnv = "E2E_SIGNING_KEY"
+
+	// databaseURL reaches the database enclave through the runtime's forwarder.
+	databaseURL = "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable"
 )
 
 type clockSample struct {
@@ -73,6 +78,27 @@ func handleEnv(w http.ResponseWriter, r *http.Request) {
 		"name":  name,
 		"value": os.Getenv(name),
 	})
+}
+
+// handleSQL runs the statement in the request body on the database enclave.
+func handleSQL(w http.ResponseWriter, r *http.Request) {
+	statement, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	connection, err := pgx.Connect(r.Context(), databaseURL)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer func() { _ = connection.Close(context.Background()) }()
+	tag, err := connection.Exec(r.Context(), string(statement))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"result": tag.String()})
 }
 
 func handleClockGet(w http.ResponseWriter, r *http.Request) {
@@ -185,6 +211,7 @@ func main() {
 	mux.HandleFunc("GET /test/env/{name}", observe(tel, "env", handleEnv))
 	mux.HandleFunc("GET /test/clock", observe(tel, "clock_get", handleClockGet))
 	mux.HandleFunc("POST /test/clock", observe(tel, "clock_set", handleClockSet))
+	mux.HandleFunc("POST /test/sql", observe(tel, "sql", handleSQL))
 
 	srv := &http.Server{Addr: addr, Handler: mux}
 	go func() {

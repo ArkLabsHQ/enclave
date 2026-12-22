@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	goruntime "runtime"
@@ -75,6 +76,7 @@ type runningDatabase struct {
 	volume     *Volume
 	postmaster *exec.Cmd
 	exited     chan struct{}
+	clients    net.Listener
 
 	detach   context.CancelFunc
 	detached chan error
@@ -97,6 +99,7 @@ func (d *runningDatabase) Wait() error {
 
 // Stop shuts PostgreSQL down and closes the volume with a final checkpoint.
 func (d *runningDatabase) Stop() error {
+	_ = d.clients.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	// At the deadline, fail the volume: each step below may wait on its flushes.
 	context.AfterFunc(ctx, func() { d.volume.fail(ErrClosed) })
@@ -185,7 +188,7 @@ func LoadSettings() (databaseSettings, error) {
 }
 
 // StartDatabase opens the volume, creating it on the first boot, and returns
-// once PostgreSQL accepts connections.
+// once PostgreSQL accepts the owner's connections.
 func StartDatabase(
 	ctx context.Context, settings databaseSettings, state runtime.EstablishedState,
 ) (*runningDatabase, error) {
@@ -234,7 +237,11 @@ func StartDatabase(
 	if err := mountCluster(volume, hostSteps(volume.Size())); err != nil {
 		return nil, err
 	}
-	return started, started.startPostgres(ctx)
+	if err := started.startPostgres(ctx); err != nil {
+		return started, err
+	}
+	started.clients, err = listenForClients(state.PeerIdentity, volume)
+	return started, err
 }
 
 func volumeKey(secrets []runtime.StaticSecret) ([]byte, error) {

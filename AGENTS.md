@@ -3,7 +3,8 @@
 ## Code layout
 
 - In a Go file, put type definitions at the top, after the imports and
-  constants.
+  constants. Put a struct's methods directly after it, and types without methods
+  before those that have them.
 
 - In a Go file, put functions that are not methods at the bottom, after the
   methods.

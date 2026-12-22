@@ -380,7 +380,7 @@ func TestCorsWildcard(t *testing.T) {
 func TestAttestationHandler(t *testing.T) {
 	t.Run("missing nonce", func(t *testing.T) {
 		rr := httptest.NewRecorder()
-		attestationHandler(&nsmW{nsm: &fakeNSM{}}, &AttestationData{}).ServeHTTP(rr,
+		attestationHandler(&nsmW{nsm: &fakeNSM{}}, (&AttestationData{}).UserData).ServeHTTP(rr,
 			httptest.NewRequest(http.MethodGet, "/enclave/attestation", nil))
 
 		if rr.Code != http.StatusBadRequest {
@@ -390,7 +390,7 @@ func TestAttestationHandler(t *testing.T) {
 
 	t.Run("bad nonce", func(t *testing.T) {
 		rr := httptest.NewRecorder()
-		attestationHandler(&nsmW{nsm: &fakeNSM{}}, &AttestationData{}).ServeHTTP(rr,
+		attestationHandler(&nsmW{nsm: &fakeNSM{}}, (&AttestationData{}).UserData).ServeHTTP(rr,
 			httptest.NewRequest(http.MethodGet, "/enclave/attestation?nonce=not-hex", nil))
 
 		if rr.Code != http.StatusBadRequest {
@@ -410,7 +410,7 @@ func TestAttestationHandler(t *testing.T) {
 		rawNonce := bytes.Repeat([]byte{0xab}, nonceNumDigits/2)
 
 		rr := httptest.NewRecorder()
-		attestationHandler(&nsmW{nsm: &fakeNSM{session: session}}, attData).ServeHTTP(
+		attestationHandler(&nsmW{nsm: &fakeNSM{session: session}}, attData.UserData).ServeHTTP(
 			rr,
 			httptest.NewRequest(http.MethodGet, "/enclave/attestation?nonce="+hex.EncodeToString(rawNonce), nil),
 		)
@@ -451,8 +451,10 @@ func TestAttestationHandler(t *testing.T) {
 		} {
 			session := &fakeNSMSession{}
 			rr := httptest.NewRecorder()
-			attestationHandler(&nsmW{nsm: &fakeNSM{session: session}}, attData).ServeHTTP(rr,
-				httptest.NewRequest(http.MethodGet, "/enclave/attestation?nonce="+nonce, nil))
+			attestationHandler(&nsmW{nsm: &fakeNSM{session: session}}, attData.UserData).ServeHTTP(
+				rr,
+				httptest.NewRequest(http.MethodGet, "/enclave/attestation?nonce="+nonce, nil),
+			)
 			require.Equal(t, http.StatusInternalServerError, rr.Code, name)
 			require.Empty(t, session.requests, "%s: nothing may be attested", name)
 		}

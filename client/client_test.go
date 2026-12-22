@@ -201,6 +201,69 @@ func TestClientBootstrapPinSequencing(t *testing.T) {
 	})
 }
 
+func TestClientIdentity(t *testing.T) {
+	pcr0, anotherPCR0 := strings.Repeat("ab", 48), strings.Repeat("cd", 48)
+	identity := ed25519.PublicKey(bytes.Repeat([]byte{7}, ed25519.PublicKeySize))
+	identityDocument := append([]byte(identityPrefix), identity...)
+	type outcome struct {
+		Identity ed25519.PublicKey
+		Err      string
+	}
+	tests := []struct {
+		name         string
+		expectedPCR0 string
+		userData     []byte
+		want         outcome
+	}{
+		{
+			name:         "the attested identity key",
+			expectedPCR0: pcr0,
+			userData:     identityDocument,
+			want:         outcome{Identity: identity},
+		},
+		{
+			name:         "another image",
+			expectedPCR0: anotherPCR0,
+			userData:     identityDocument,
+			want: outcome{
+				Err: fmt.Sprintf("PCR0 mismatch: expected %s, got %s", anotherPCR0, pcr0),
+			},
+		},
+		{
+			name:         "an attestation of something else",
+			expectedPCR0: pcr0,
+			userData:     testUserData([sha256.Size]byte{1}, identity),
+			want:         outcome{Err: "the enclave attests no identity key"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			attested, err := hex.DecodeString(pcr0)
+			require.NoError(t, err)
+			serveIdentity := func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/enclave/v1/identity" {
+					http.NotFound(w, r)
+					return
+				}
+				nonce, _ := hex.DecodeString(r.URL.Query().Get("nonce"))
+				_, _ = w.Write([]byte(buildInsecureCOSEDoc(nitrite.Document{
+					PCRs: map[uint][]byte{0: attested}, Nonce: nonce, UserData: test.userData,
+				})))
+			}
+			srv := httptest.NewTLSServer(http.HandlerFunc(serveIdentity))
+			defer srv.Close()
+			c, err := New(srv.URL, Options{
+				ExpectedPCR0: test.expectedPCR0, InsecureSkipCOSEVerify: true,
+			})
+			require.NoError(t, err)
+
+			got, err := c.Identity(t.Context())
+
+			require.Equal(t, test.want, outcome{Identity: got, Err: errorText(err)})
+		})
+	}
+}
+
 func TestNewRequiresHTTPSBaseURL(t *testing.T) {
 	pcr0 := strings.Repeat("ab", 48)
 
@@ -625,4 +688,12 @@ func TestClientSignedResponsesAcrossGenerations(t *testing.T) {
 			require.Empty(t, current.appPaths)
 		})
 	}
+}
+
+// errorText is err's message, or "" for nil.
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }

@@ -23,9 +23,9 @@ import (
 	"github.com/hf/nitrite"
 )
 
-// fetchAndVerifyAttestation fetches the attestation document from the enclave,
-// verifies it against the AWS Nitro root certificate chain, checks the nonce,
-// and validates PCR0 against the expected value.
+// fetchAndVerifyAttestation fetches the attestation document at path from the
+// enclave, verifies it against the AWS Nitro root certificate chain, checks the
+// nonce, and validates PCR0 against the expected value.
 //
 // When insecureSkipCOSEVerify is true, the COSE Sign1 signature + cert chain
 // check is bypassed (the document is parsed manually). PCR0 and nonce checks
@@ -34,7 +34,7 @@ import (
 func fetchAndVerifyAttestation(
 	ctx context.Context,
 	httpClient *http.Client,
-	baseURL, expectedPCR0 string,
+	baseURL, path, expectedPCR0 string,
 	insecureSkipCOSEVerify bool,
 ) (*nitrite.Result, error) {
 	// Generate a random nonce to prevent replay attacks.
@@ -44,7 +44,7 @@ func fetchAndVerifyAttestation(
 	}
 	nonceHex := hex.EncodeToString(nonce)
 
-	url := strings.TrimRight(baseURL, "/") + "/enclave/attestation?nonce=" + nonceHex
+	url := strings.TrimRight(baseURL, "/") + path + "?nonce=" + nonceHex
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err

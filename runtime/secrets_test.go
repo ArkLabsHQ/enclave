@@ -140,6 +140,17 @@ func TestDeriveResponseSigningKey(t *testing.T) {
 	require.False(t, ed25519.Verify(successorPublicKey, message, predecessorSignature))
 }
 
+// Independent Python hashlib/hmac and cryptography vector. database-enclave.nix
+// gives its database this seed and expects this identity of it.
+func TestDerivePeerIdentityKey(t *testing.T) {
+	key, err := derivePeerIdentityKey(
+		mustDecodeHex(t, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
+	)
+	require.NoError(t, err)
+	require.Equal(t, "4e047d2eadcb63256cfc638907d253b62c3e8ddcf4a4d7ae6cb78af031736ae0",
+		hex.EncodeToString(key.Public().(ed25519.PublicKey)))
+}
+
 func TestDeriveValidScalarSelection(t *testing.T) {
 	seed := mustDecodeHex(t, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
 	// Independent Python hashlib/hmac vectors from one HKDF expansion.
@@ -203,6 +214,9 @@ func TestDerivedSeedLengthAcrossHelpers(t *testing.T) {
 			_, err = deriveACMEAccountKey(seed)
 			require.ErrorContains(t, err, "seed must be 32 bytes")
 			key, err := deriveResponseSigningKey(seed, make([]byte, 48))
+			require.ErrorContains(t, err, "seed must be 32 bytes")
+			require.Nil(t, key)
+			key, err = derivePeerIdentityKey(seed)
 			require.ErrorContains(t, err, "seed must be 32 bytes")
 			require.Nil(t, key)
 		})

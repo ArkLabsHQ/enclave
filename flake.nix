@@ -74,6 +74,25 @@
                 tags = [ "netgo" ];
               });
 
+              # The init of a PostgreSQL sandbox, see lib.buildDatabaseImage.
+              database = pkgs.buildGoModule {
+                pname = "database";
+                inherit version;
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./database
+                    ./runtime
+                    ./internal/migration
+                    ./internal/signing
+                  ];
+                };
+                modRoot = "database";
+                subPackages = [ "cmd/database" ];
+                vendorHash = "sha256-477B88mWT20gJk6610RMZma0EgnXxatu1fNoxoVeWew=";
+                env.CGO_ENABLED = "0";
+              };
+
               # x86_64-linux only, like runtime: aarch64 EIFs measure correctly but
               # cannot boot. Built from nix/tests/test-app, and exposed so this repo can
               # exercise its own eif-build workflow against a real EIF.
@@ -141,10 +160,32 @@
             previous-release
             ;
         }).checks
+        // {
+          database-enclave = import ./nix/tests/database-enclave.nix {
+            inherit pkgs self;
+            inherit (import ./nix/tests { inherit pkgs system self previous-release; })
+              awsNode
+              commonEifEnv
+              mkTestEif
+              mkEnclaveNode
+              ;
+          };
+          database-enclave-async = import ./nix/tests/database-enclave.nix {
+            inherit pkgs self;
+            inherit (import ./nix/tests { inherit pkgs system self previous-release; })
+              awsNode
+              commonEifEnv
+              mkTestEif
+              mkEnclaveNode
+              ;
+            ioEngine = "Async";
+          };
+        }
       );
 
       lib = {
         buildEif = import ./nix/build-eif.nix { inherit self aws-nitro-util; };
+        buildDatabaseImage = import ./nix/build-database-image.nix { inherit self; };
       };
     };
 }

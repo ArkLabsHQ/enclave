@@ -44,6 +44,9 @@ import (
 	"github.com/ArkLabsHQ/enclave/internal/signing"
 )
 
+// identityPrefix starts the user_data of /enclave/v1/identity, before the key.
+const identityPrefix = "identity:"
+
 // Options configures the enclave client.
 type Options struct {
 	// ExpectedPCR0 is the hex-encoded PCR0 value to verify against.
@@ -357,6 +360,24 @@ func (c *Client) VerifyAttestation(ctx context.Context) (*AttestationResult, err
 	return c.verify(ctx)
 }
 
+// Identity returns the key the enclave attests at /enclave/v1/identity, by
+// which other enclaves recognise its deployment.
+func (c *Client) Identity(ctx context.Context) (ed25519.PublicKey, error) {
+	result, err := fetchAndVerifyAttestation(ctx, c.bootstrapClient, c.baseURL,
+		"/enclave/v1/identity", c.opts.ExpectedPCR0, c.opts.InsecureSkipCOSEVerify)
+	if err != nil {
+		return nil, err
+	}
+	identity, ok := bytes.CutPrefix(result.Document.UserData, []byte(identityPrefix))
+	if !ok {
+		return nil, fmt.Errorf("the enclave attests no identity key")
+	}
+	if len(identity) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("the enclave attests a %d-byte identity key", len(identity))
+	}
+	return identity, nil
+}
+
 // ensureVerified returns cached attestation or re-verifies.
 func (c *Client) ensureVerified(ctx context.Context) (*AttestationResult, error) {
 	c.mu.RLock()
@@ -377,6 +398,7 @@ func (c *Client) verify(ctx context.Context) (*AttestationResult, error) {
 		ctx,
 		c.bootstrapClient,
 		c.baseURL,
+		"/enclave/attestation",
 		c.opts.ExpectedPCR0,
 		c.opts.InsecureSkipCOSEVerify,
 	)

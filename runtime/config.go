@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -44,6 +46,11 @@ const (
 	envMetrics          = "ENCLAVE_METRICS"
 	envOtelEndpointEnv  = "ENCLAVE_OTEL_ENDPOINT_ENV"
 	envOtelTokenEnv     = "ENCLAVE_OTEL_TOKEN_ENV"
+
+	// The database enclave the runtime forwards the app's connections to.
+	envDatabaseAddress  = "ENCLAVE_DATABASE_ADDRESS"
+	envDatabasePCR0     = "ENCLAVE_DATABASE_PCR0"
+	envDatabaseIdentity = "ENCLAVE_DATABASE_IDENTITY"
 
 	// ACME settings: baked defaults the SSM overlay may replace.
 	envUseACME       = "ENCLAVE_USE_ACME"
@@ -115,6 +122,14 @@ const (
 	defaultAppName      = "app"
 )
 
+// DatabaseEnclave is a database enclave the app reaches on databaseForwarderAddress.
+// It comes from the measured image only, so the host cannot point the app elsewhere.
+type DatabaseEnclave struct {
+	Address  string
+	PCR0     []byte
+	Identity ed25519.PublicKey
+}
+
 // Config holds runtime HTTP/network settings, the enclave's identity, and the
 // security settings the measured image settles rather than an operator.
 type Config struct {
@@ -155,6 +170,7 @@ type Config struct {
 	UpstreamProtocol string   // revProxy-to-app HTTP version: auto (match inbound), h2c, or h1.
 	ViproxyInAddr    string
 	ViproxyOutAddr   string
+	Database         *DatabaseEnclave // nil unless the image names one
 
 	KMSLocked                     bool
 	InsecureVerifySkipped         bool
@@ -258,6 +274,9 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	if cfg.UseACME, err = takeEnvBool(envUseACME); err != nil {
+		return nil, err
+	}
+	if cfg.Database, err = takeDatabaseEnclave(); err != nil {
 		return nil, err
 	}
 
@@ -623,6 +642,33 @@ func takeEnvRaw(key string) string {
 // takeEnv is takeEnvRaw with surrounding whitespace trimmed.
 func takeEnv(key string) string {
 	return strings.TrimSpace(takeEnvRaw(key))
+}
+
+// takeDatabaseEnclave reads the database enclave's settings: all three, or none.
+func takeDatabaseEnclave() (*DatabaseEnclave, error) {
+	address := takeEnv(envDatabaseAddress)
+	pcr0Hex := strings.ToLower(takeEnv(envDatabasePCR0))
+	identityHex := takeEnv(envDatabaseIdentity)
+	if address == "" && pcr0Hex == "" && identityHex == "" {
+		return nil, nil
+	}
+	if address == "" {
+		return nil, fmt.Errorf("%s must be set with %s and %s",
+			envDatabaseAddress, envDatabasePCR0, envDatabaseIdentity)
+	}
+	_, pcr0, err := normalizePCR0(pcr0Hex)
+	if err != nil {
+		return nil, fmt.Errorf("%s %w", envDatabasePCR0, err)
+	}
+	identity, err := hex.DecodeString(identityHex)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", envDatabaseIdentity, err)
+	}
+	if len(identity) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%s must be %d hex bytes",
+			envDatabaseIdentity, ed25519.PublicKeySize)
+	}
+	return &DatabaseEnclave{Address: address, PCR0: pcr0, Identity: identity}, nil
 }
 
 func takeEnvDefault(key, fallback string) string {
